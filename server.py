@@ -1,4 +1,4 @@
-"""TwinTeleop PhAIL scripted pick policy server -- M2 (Cartesian blind pick).
+"""TwinTeleop PhAIL scripted pick policy server -- M3 (Cartesian blind pick).
 
 Speaks the Positronic policy API (protocol v3) on port 8000 with no arguments,
 per the Physical AI Competition rules (competition.phail.ai/rules):
@@ -13,27 +13,54 @@ Wire contract pinned from the official Positronic sources (read as text,
 2026-12-09, no package installed for this round):
 ``docs/connect-your-model.md`` (wire format, observation/action tables),
 ``positronic/policy/codecs/README.md`` (codec catalog) and
-``positronic/policy/codecs/{action,base}.py`` (wire names, versions, args).
+``positronic/policy/codecs/{action,base,geometry}.py`` (wire names, versions,
+args), plus ``positronic_model_server`` 0.3.5 ``server.py`` (handshake meta).
 * ``Model`` / ``Session`` / ``ModelServer`` + ``WebsocketWire`` /
   ``ServedHostPort`` from ``positronic_model_server`` 0.3.5 (installed).
 * Declared stack (all names/versions resolve in the 0.4.13 client registry):
   - ``change_ee_frame`` v2 (site ``gripper``, identity transform): states
-    ``ee_frames``, so the harness sends ``robot_state.ee_pose``. (Dec 2
-    organiser mail: a server that does not state ee_frames gets no ee_pose
-    and its Cartesian commands fail.)
-  - ``absolute_position_action`` v1 (defaults: ``tgt_ee_pose_key`` =
+    ``ee_frames`` for ``robot_state.ee_pose`` / ``robot_command.pose`` /
+    ``robot_command``.
+  - ``absolute_position_action`` v1 (``tgt_ee_pose_key`` =
     ``robot_command.pose``, ``tgt_grip_key`` = ``target_grip``,
-    ``rotation_rep`` = quat): decodes the server's ``action`` answer, an
-    8-D float32 vector [x, y, z, qw, qx, qy, qz, grip], into a
-    ``CartesianPosition`` command + ``target_grip``. (Codec base
-    ``WIRE_VERSION`` is 1; ``AbsolutePositionAction`` does not override it.)
+    ``rotation_rep`` = quat, declared explicitly): decodes the server's
+    ``action`` answer, an 8-D float32 vector [x, y, z, qw, qx, qy, qz, grip],
+    into a ``CartesianPosition`` command + ``target_grip``. (Codec base
+    ``WIRE_VERSION`` is 1.)
   - ``chunked_schedule`` v2 (fps=20): paces inference calls.
+* Model metadata states ``ee_frames`` explicitly (see M3 note below): the
+  platform client reads the frame from the handshake metadata, and the
+  lightweight model server never copies the declared stack's frame meta
+  into it, so a server that only declares ``change_ee_frame`` still gets
+  no ``robot_state.ee_pose``.
 * Observation keys: ``robot_state.ee_pose`` (7,) x, y, z, qw, qx, qy, qz
   (quaternion wxyz, grip point, rig frame); ``robot_state.q`` (7,);
   ``robot_state.dq``; ``robot_state.ee_wrench`` (6,) fx, fy, fz, tx, ty, tz;
   ``grip`` scalar in [0, 1]; ``image.wrist`` / ``image.exterior`` /
   ``image.exterior_2``; ``task`` (words).
 * Result: ``{'action': np.float32[8]}``. Grip is a closure scalar in [0, 1].
+
+M3 (2026-12-09): submission 11661db961226a0c errored after 1 min, no score,
+on two wire faults, both in the declaration, not the pick logic:
+  1. molmo: the platform client could not build the declared stack --
+     ``AbsolutePositionAction.__init__() missing 2 required positional
+     arguments: 'tgt_ee_pose_key' and 'tgt_grip_key'``. The platform's
+     codec version requires both keys; M2 declared none and relied on
+     defaults that exist in positronic 0.4.13/main but not in the
+     platform's client. Fixed by declaring both keys explicitly (plus
+     ``rotation_rep="quat"``) with the canonical values from
+     ``positronic.keys`` (``TARGET_EE_POSE`` = ``robot_command.pose``,
+     ``TARGET_GRIP`` = ``target_grip``).
+  2. robolab: the platform sent observations with no ``robot_state.ee_pose``
+     ("ee_frames stated but pose missing"). The client reads ``ee_frames``
+     from the server's handshake metadata, and the lightweight model
+     server puts ``model.metadata`` verbatim into that meta without
+     copying the declared stack's frame meta (``PolicyServer`` does copy
+     it; a server of another kind must state the frames itself, per
+     ``docs/connect-your-model.md`` "State the end-effector frame").
+     M2's metadata had no ``ee_frames`` entry at all. Fixed by stating
+     ``ee_frames`` in the Model metadata (site ``gripper``, no offset).
+  The pick phases (APPROACH/DESCEND/CLOSE/LIFT/HOLD) are unchanged.
 
 M2 policy: BLIND CARTESIAN PICK. It is honest about what it does not know:
 no perception runs on this server, so the object position is unknown and the
@@ -100,7 +127,16 @@ CLIENT_STACK = sequence(
         transform=[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
         keys=["robot_state.ee_pose", "robot_command.pose", "robot_command"],
     ),
-    component("absolute_position_action", version=1),
+    component(
+        "absolute_position_action",
+        version=1,
+        # Declared explicitly: the platform client builds this codec from
+        # the declared args and its version requires both keys (no
+        # defaults). Canonical values from positronic.keys.
+        tgt_ee_pose_key="robot_command.pose",
+        tgt_grip_key="target_grip",
+        rotation_rep="quat",
+    ),
     component("chunked_schedule", version=2, fps=20),
 )
 
@@ -246,7 +282,21 @@ class PickModel(Model):
     def __init__(self) -> None:
         super().__init__(
             parameters={},
-            metadata={"policy": "twinteleop-scripted-pick", "policy_version": "m2"},
+            metadata={
+                "policy": "twinteleop-scripted-pick",
+                "policy_version": "m3",
+                # The platform client reads ee_frames from the handshake
+                # metadata: the lightweight model server puts model.metadata
+                # verbatim into the handshake meta and never copies the
+                # declared stack's frame meta into it. Without this entry
+                # the rig sends no robot_state.ee_pose (M2 fault 2).
+                # Site must be "gripper"; no offset means the grip point
+                # as the rig reports it.
+                "ee_frames": {
+                    "robot_state.ee_pose": {"site": "gripper"},
+                    "robot_command.pose": {"site": "gripper"},
+                },
+            },
         )
 
     def prepare_session(self, params) -> Session:
