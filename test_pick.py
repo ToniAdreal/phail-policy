@@ -1,4 +1,4 @@
-"""Local wire test for the PhAIL scripted pick policy server (M2).
+"""Local wire test for the PhAIL scripted pick policy server (M3).
 
 No simulator, no GPU, no network: starts the server in-process on an
 ephemeral port and drives it with the raw WebSocket client wire from
@@ -26,7 +26,14 @@ Checks:
    in [0, 1], served within 15 s;
 8. two parallel sessions keep independent state (different start poses);
 9. an observation with no ee_pose fails loudly (error message, no wild
-   Cartesian target) and a clean end_session handshake and server shutdown.
+   Cartesian target) and a clean end_session handshake and server shutdown;
+10. (M3) the declared action args are explicit (tgt_ee_pose_key,
+    tgt_grip_key, rotation_rep) and the handshake metadata states ee_frames
+    (site gripper for both pose keys) -- the two M2 submission faults;
+11. (M3) the declared stack builds as the platform client builds it: each
+    codec from its spec args (``Codec.from_spec_args``). Skipped when the
+    ``positronic`` package is not installed (local venv); the CI workflow
+    installs positronic 0.4.13, so it runs there.
 
 Run: ``python test_pick.py`` (exit 0 = pass). Needs the venv in this dir:
 ``python -m venv .venv && .venv/bin/python -m pip install -r requirements.txt``.
@@ -142,6 +149,38 @@ def main():
     assert versions == {"change_ee_frame": 2, "absolute_position_action": 1, "chunked_schedule": 2}, versions
     assert first.max_in_flight == 1
     print("handshake OK: protocol v3, stack", components, versions)
+
+    # 10. (M3) The declared action args are explicit: the platform client
+    # requires tgt_ee_pose_key/tgt_grip_key and M2 declared none.
+    by_name = {node["name"]: node for node in stack["seq"]}
+    action_args = by_name["absolute_position_action"]["args"]
+    assert action_args["tgt_ee_pose_key"] == "robot_command.pose", action_args
+    assert action_args["tgt_grip_key"] == "target_grip", action_args
+    assert action_args["rotation_rep"] == "quat", action_args
+    # The handshake metadata must state ee_frames: the platform reads the
+    # frame from metadata, and M2 stated none, so the rig sent no ee_pose.
+    ee_frames = first.meta.get("ee_frames")
+    assert ee_frames == {
+        "robot_state.ee_pose": {"site": "gripper"},
+        "robot_command.pose": {"site": "gripper"},
+    }, ee_frames
+    print("declaration OK: action args explicit, ee_frames in metadata")
+
+    # 11. (M3) The declared stack builds as the platform client builds it:
+    # each codec from its spec args. Skipped when the positronic package
+    # is not installed (local venv); CI installs positronic 0.4.13.
+    try:
+        from positronic.policy.codecs import AbsolutePositionAction, ChangeEEFrame
+    except ImportError:
+        print("client-stack construction check SKIPPED: positronic package not installed")
+    else:
+        apa = AbsolutePositionAction.from_spec_args(**by_name["absolute_position_action"]["args"])
+        assert apa.tgt_ee_pose_key == "robot_command.pose", apa.tgt_ee_pose_key
+        assert apa.tgt_grip_key == "target_grip", apa.tgt_grip_key
+        cef = ChangeEEFrame.from_spec_args(**by_name["change_ee_frame"]["args"])
+        assert "robot_state.ee_pose" in cef.meta["ee_frames"], cef.meta
+        assert cef.meta["ee_frames"]["robot_state.ee_pose"]["site"] == "gripper", cef.meta
+        print("client-stack construction OK: AbsolutePositionAction + ChangeEEFrame build from the declaration")
 
     # Drive the episode with perfect tracking: measured pose = last target.
     measured = HOME.copy()
@@ -259,7 +298,7 @@ def main():
     thread.join(10)
     assert not thread.is_alive(), "server thread did not stop"
     assert not errors, errors
-    print("M2 PICK TEST PASSED")
+    print("M3 PICK TEST PASSED")
 
 
 if __name__ == "__main__":
