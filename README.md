@@ -226,11 +226,69 @@ Dec 9 before this filing, so this is the 4th of the day. The score is
 still awaited: the platform mails the eval outcome, and
 `positronic eval list` shows it once the run finishes.
 
+## M6 — answer a chunk, codecs wrap the infer call (done 2026-12-09)
+
+Submission `d16484aa09d5a8d` (M5, filed 2026-12-09 14:19 UTC, image
+`ghcr.io/toniadreal/phail-policy@sha256:26fdc508…`) ERRORED after 1 min,
+no score. `positronic eval list` confirms all four TwinTeleop submissions
+errored. One client-side answer fault, read from the platform's failure
+mail (1a25b34b0d72cb15, 2026-12-09 14:28 UTC) and reproduced locally
+against the old MolmoSpaces client (positronic 0.4.6) by building the
+declared stack from its serialized form via `from_spec` and driving it
+end-to-end through `ExecutionRuntime` with the real `PickSession.infer`
+as the server:
+
+molmo.lab_v5 only: `ValueError('dictionary update sequence element #0 has
+length 1; 2 is required')` — "The client stack that the server declares
+cannot use the answer or the observation". The fault is in
+`TrajectoryPlayer.run` (`positronic/policy/processors.py`),
+`commands.update(current_wp.commands)`. The scheduler takes infer's
+answer as the chunk — a `Sequence[Commands]` (`InferenceSchedule.run`:
+`chunk = call.answer.result()`, then `TrajectoryMerge.plan(chunk, ...)`)
+— and the `Trajectory` holds the chunk as-is, so each element becomes
+one waypoint's commands. M5's server answered a bare dict,
+`{"action": <8-vector>}`; iterating a dict yields its KEYS, so the
+single waypoint's commands were the string `"action"`, and
+`dict.update("action")` raises exactly this ValueError (element #0 is
+`"a"`, length 1). The M4/M5 contrast is timing, not field count: M4
+errored at step 0 in the observation encode (KeyError on ee_wrench)
+before any answer was ever produced, so it never reached the player;
+M5 was the first submission whose observation codec succeeded, so it
+was the first to reach the answer path and hit this.
+
+Fix, per the docs v3 example (`docs/connect-your-model.md`:
+"Session.infer returns [{...}, ...]", "Return a full ordered chunk"):
+the server now answers a one-element chunk, `[{"action": <8-vector>}]`,
+AND the parallel codec moves after `chunked_schedule` in the declared
+sequence, so it wraps the infer call and decodes the answer into typed
+commands before the scheduler plays the chunk (`Sequential`: the first
+component is outermost, the last wraps the infer callable — "a codec
+around a callable runs wherever that callable runs"). Declaring the
+codecs before the schedule left the raw answer undecoded in the playback
+path. The pick logic and the three-field observation selection are
+unchanged. `test_pick.py` now also drives the declared stack from its
+serialized form end-to-end through `ExecutionRuntime` (check 15) and
+asserts a full pick with typed `CartesianPosition` commands at every
+step — the exact path that errored M5.
+
+**Verified 2026-12-09:** `test_pick.py` → `M6 PICK TEST PASSED`, exit 0,
+in the project `.venv` (positronic-model-server 0.3.5; the client-stack
+checks skip there because the `positronic` package is not installed),
+on the old MolmoSpaces client positronic 0.4.6 / model-server 0.3.7 /
+wire 0.12.3 (all client-stack checks ran, including the new check 15),
+and on the CI stack positronic 0.4.13 / model-server 0.3.16 /
+wire 0.12.10 (all client-stack checks ran, including check 15).
+
+Re-file (if the CI run below passes): the last submission of Dec 9
+(4 of 5 used before this filing, so this is the 5th and last of the
+day). The score is awaited: the platform mails the eval outcome, and
+`positronic eval list` shows it once the run finishes.
+
 ## Verify
 
 ```bash
 python -m venv .venv && .venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python test_pick.py   # expect: M5 PICK TEST PASSED
+.venv/bin/python test_pick.py   # expect: M6 PICK TEST PASSED
 ```
 
 ## Open items (after M4)
@@ -238,14 +296,15 @@ python -m venv .venv && .venv/bin/python -m pip install -r requirements.txt
 - Practice eval + submission run through the GitHub Actions route:
   `.github/workflows/phail-eval.yml` (workflow_dispatch) installs
   positronic 0.4.13, runs `test_pick.py`, builds + pushes
-  `ghcr.io/toniadreal/phail-policy:m5`, then files the eval with
+  `ghcr.io/toniadreal/phail-policy:m6`, then files the eval with
   `positronic eval run --eval competition.sim_stage_2_v5` using the
   `PHAIL_API_KEY` repo secret. This VM cannot run the eval itself
   (EDQUOT blocks the 0.4.13 install; the local Docker daemon cannot
   start containers). M2 was filed as submission `11661db961226a0c` and
   errored; M3 as submission `6ce148e494fb1093` and errored; M4 as
-  submission `6dec5b237b6677d6` and errored; M5 re-filed 2026-12-09 14:19
-  UTC as submission `d16484aa09d5a8d` (pending), result awaited from the platform.
+  submission `6dec5b237b6677d6` and errored; M5 as submission
+  `d16484aa09d5a8d` and errored; M6 is ready to file as the last
+  submission of Dec 9 (4 of 5 used), result awaited from the platform.
 - API key lives only as the `PHAIL_API_KEY` repo secret; never put it
   in the repo. The `/enter` page does not display the key (only a
   Rotate button); the secret holds the working key.

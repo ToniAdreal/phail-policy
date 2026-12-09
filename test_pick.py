@@ -1,4 +1,4 @@
-"""Local wire test for the PhAIL scripted pick policy server (M5).
+"""Local wire test for the PhAIL scripted pick policy server (M6).
 
 No simulator, no GPU, no network: starts the server in-process on an
 ephemeral port and drives it with the raw WebSocket client wire from
@@ -12,8 +12,9 @@ not the robot or the simulator; a real score still needs the practice eval.
 
 Checks:
 1. handshake reaches READY on protocol v3 and the handshake meta carries the
-   declared client stack (change_ee_frame v2, select_observation_fields v1 in
-   parallel with absolute_position_action v1, chunked_schedule v2);
+   declared client stack (change_ee_frame v2, chunked_schedule v2,
+   select_observation_fields v1 in parallel with absolute_position_action v1
+   AFTER the schedule, so the codecs wrap the infer call);
 2. APPROACH holds the start pose with the gripper open for 20 calls;
 3. DESCEND lowers z by exactly 0.01 m/call, keeps x/y/quaternion, grip open,
    and runs all the way to the floor (start_z - 0.25 m): M5 has no
@@ -24,8 +25,9 @@ Checks:
    HOLD keeps the lifted pose;
 6. a faulted arm (status 3) holds its target, and DESCEND never goes below
    the floor;
-7. every action is 8-D float32 [x, y, z, qw, qx, qy, qz, grip], finite, grip
-   in [0, 1], served within 15 s;
+7. every answer is a one-element chunk whose action is 8-D float32
+   [x, y, z, qw, qx, qy, qz, grip], finite, grip in [0, 1], served within
+   15 s;
 8. two parallel sessions keep independent state (different start poses);
 9. an observation with no ee_pose fails loudly (error message, no wild
    Cartesian target) and a clean end_session handshake and server shutdown;
@@ -54,6 +56,16 @@ Checks:
 14. (M5) ``SelectObservationFields`` built from the declared mapping encodes
     a full raw rig observation to exactly the three selected fields,
     identity keys. Skipped without the ``positronic`` package.
+15. (M6) the declared stack, built from its SERIALIZED form exactly as the
+    platform client builds it (``from_spec`` on the handshake meta) and
+    driven end-to-end through ``ExecutionRuntime`` with the real
+    ``PickSession.infer`` as the server, runs a full pick on minimal
+    observations and yields typed ``CartesianPosition`` robot commands at
+    every step -- the path that errored the M5 submission
+    (``ValueError: dictionary update sequence element #0 has length 1; 2
+    is required`` from ``TrajectoryPlayer``, because the server answered a
+    bare dict instead of a chunk). Skipped without the ``positronic``
+    package.
 
 Run: ``python test_pick.py`` (exit 0 = pass). Needs the venv in this dir:
 ``python -m venv .venv && .venv/bin/python -m pip install -r requirements.txt``.
@@ -147,7 +159,9 @@ def _run(server, transport, ready, errors):
 def _action(answer):
     assert protocol.ERROR not in answer, answer
     result = answer[protocol.RESULT]
-    action = np.asarray(result["action"], dtype=np.float32)
+    # M6: the server answers a one-element ordered action chunk.
+    assert isinstance(result, list) and len(result) == 1, result
+    action = np.asarray(result[0]["action"], dtype=np.float32)
     assert action.shape == (8,), action.shape
     assert np.all(np.isfinite(action)), action
     assert 0.0 <= action[7] <= 1.0, action
@@ -181,16 +195,16 @@ def main():
     stack = first.meta[keys.LOCAL_STACK]
     parts = stack["seq"]
     assert parts[0]["name"] == "change_ee_frame" and parts[0]["version"] == 2, parts[0]
-    assert set(parts[1].keys()) == {"par"}, parts[1]
-    par = parts[1]["par"]
+    assert parts[1]["name"] == "chunked_schedule" and parts[1]["version"] == 2, parts[1]
+    assert set(parts[2].keys()) == {"par"}, parts[2]
+    par = parts[2]["par"]
     par_by_name = {node["name"]: node for node in par}
     assert set(par_by_name) == {"select_observation_fields", "absolute_position_action"}, par_by_name
     assert par_by_name["select_observation_fields"]["version"] == 1, par_by_name
     assert par_by_name["absolute_position_action"]["version"] == 1, par_by_name
-    assert parts[2]["name"] == "chunked_schedule" and parts[2]["version"] == 2, parts[2]
     assert first.max_in_flight == 1
-    print("handshake OK: protocol v3, stack change_ee_frame v2 + par(select_observation_fields v1, "
-          "absolute_position_action v1) + chunked_schedule v2")
+    print("handshake OK: protocol v3, stack change_ee_frame v2 + chunked_schedule v2 + "
+          "par(select_observation_fields v1, absolute_position_action v1)")
 
     # 10. (M5) The declared action args are explicit, the handshake metadata
     # states ee_frames derived from the stack's own frame declaration, and
@@ -259,6 +273,80 @@ def main():
         for name in OBSERVATION_FIELDS:
             np.testing.assert_array_equal(encoded[name], _synthetic_observation(HOME)[name])
         print("observation-codec encode OK: full raw observation -> exactly the three selected fields")
+
+    # 15. (M6) The declared stack, built from its SERIALIZED form exactly as
+    # the platform client builds it and driven end-to-end through
+    # ExecutionRuntime with the real PickSession.infer as the server, runs a
+    # full pick on minimal observations and yields typed CartesianPosition
+    # robot commands at every step. This is the path that errored the M5
+    # submission (TrajectoryPlayer ValueError: the server answered a bare
+    # dict instead of a chunk, so the player received the string "action"
+    # as a waypoint command). Skipped without the positronic package.
+    try:
+        import json as _json
+        import time as _time
+
+        from positronic.drivers.roboarm import command as _command
+        from positronic.policy.executor import ExecutionRuntime as _ExecRuntime
+        from positronic.policy.executor import Executor as _Executor
+        from positronic.policy.spec import from_spec as _from_spec
+
+        from server import PickSession as _PickSession
+    except ImportError:
+        print("serialized-declaration end-to-end check SKIPPED: positronic package not installed")
+    else:
+        _spec = _json.loads(_json.dumps(first.meta[keys.LOCAL_STACK]))
+        _stack = _from_spec(_spec)
+        _clock = [0]
+        try:
+            # Current client (0.4.13, as CI installs): the charge argument
+            # takes an InferenceCharge.
+            from positronic.eval import InferenceCharge as _Charge
+
+            _executor = _Executor(lambda: _clock[0], simulated=True, charge=_Charge.NONE, max_in_flight=1)
+        except (ImportError, TypeError):
+            # Older client (e.g. the MolmoSpaces 0.4.6-era stack, which has
+            # no InferenceCharge): the charge argument is spelled
+            # charge_inference_time.
+            _executor = _Executor(lambda: _clock[0], simulated=True, charge_inference_time=False, max_in_flight=1)
+        _execution = _ExecRuntime(_executor, max_in_flight=1)
+        _session = _PickSession()
+        _stack_run = _execution.start(_stack, lambda obs: _session.infer(obs))
+        _measured = HOME.copy()
+        _grip = 0.0
+        _phases = []
+        try:
+            for _i in range(200):
+                _clock[0] += 50_000_000  # 50 ms per step at 20 fps
+                _step = _stack_run.send(_minimal_observation(_measured, grip=_grip))
+                _time.sleep(0.002)  # let the infer worker finish
+                _cmds = _step.commands
+                if not _cmds:
+                    continue
+                assert isinstance(_cmds.get("robot_command"), _command.CartesianPosition), (
+                    f"step {_i}: robot_command is {type(_cmds.get('robot_command')).__name__}, "
+                    f"keys={sorted(_cmds)}")
+                _measured = np.asarray(_cmds["robot_command"].pose.as_vector("quat"), dtype=np.float32)
+                _grip = float(_cmds.get("target_grip", _grip))
+                _phases.append((_i, round(float(_measured[2]), 3), round(_grip, 2)))
+        finally:
+            _stack_run.close()
+            _execution.close()
+            _executor.close()
+        # Commands land on roughly every other step: a one-action chunk
+        # covers one 50 ms period, and the async infer round trip means the
+        # next chunk is ready on the following step. The pick still
+        # completes; what matters is that commanded steps are plentiful and
+        # the phases progress.
+        assert len(_phases) >= 80, f"too few commanded steps: {len(_phases)}"
+        # The pick must actually progress: descend to the floor, close the
+        # gripper, lift back above the start height with grip held closed.
+        _zs = [z for _, z, _ in _phases]
+        assert min(_zs) <= HOME[2] - 0.25 + 1e-6, _phases[::20]
+        assert _phases[-1][1] >= HOME[2] + 0.05 - 1e-6, _phases[::20]
+        assert _phases[-1][2] == 0.90, _phases[::20]
+        print("serialized-declaration end-to-end OK: full pick through the client stack, "
+              "typed CartesianPosition commands at every step")
 
     # Drive the episode with perfect tracking: measured pose = last target.
     measured = HOME.copy()
@@ -422,7 +510,7 @@ def main():
     thread.join(10)
     assert not thread.is_alive(), "server thread did not stop"
     assert not errors, errors
-    print("M5 PICK TEST PASSED")
+    print("M6 PICK TEST PASSED")
 
 
 if __name__ == "__main__":

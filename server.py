@@ -1,4 +1,4 @@
-"""TwinTeleop PhAIL scripted pick policy server -- M5 (Cartesian blind pick).
+"""TwinTeleop PhAIL scripted pick policy server -- M6 (Cartesian blind pick).
 
 Speaks the Positronic policy API (protocol v3) on port 8000 with no arguments,
 per the Physical AI Competition rules (competition.phail.ai/rules):
@@ -24,11 +24,19 @@ v3 example with ``select_observation_fields`` beside the action codec),
   - ``change_ee_frame`` v2 (site ``gripper``, identity transform): states
     ``ee_frames`` for ``robot_state.ee_pose`` / ``robot_command.pose`` /
     ``robot_command``.
-  - ``select_observation_fields`` v1 in parallel with the action codec:
-    the client sends the server exactly the fields the policy reads
-    (``robot_state.ee_pose``, ``robot_state.status``, ``grip``), identity
-    mapping, nothing else. Without an observation codec the client sends
-    no observation fields at all (platform mail 2026-12-09 09:05 UTC).
+  - ``chunked_schedule`` v2 (fps=20): paces inference calls.
+  - ``select_observation_fields`` v1 in parallel with the action codec,
+    AFTER the schedule (the v3 example order in
+    ``docs/connect-your-model.md``): the parallel codec wraps the infer
+    call, so it encodes the observation the server receives and decodes
+    the answer into typed commands BEFORE the scheduler plays the chunk.
+    Declaring the codecs before the schedule left the raw answer
+    undecoded in the playback path (M6 note below).
+    The observation codec selects the client to send exactly the fields
+    the policy reads (``robot_state.ee_pose``, ``robot_state.status``,
+    ``grip``), identity mapping, nothing else. Without an observation
+    codec the client sends no observation fields at all (platform mail
+    2026-12-09 09:05 UTC).
     ``robot_state.ee_wrench`` is NOT selected: the MolmoSpaces client
     sends no such key (M5 note below), and selecting it raises KeyError
     in the client's encode.
@@ -38,7 +46,6 @@ v3 example with ``select_observation_fields`` beside the action codec),
     ``action`` answer, an 8-D float32 vector [x, y, z, qw, qx, qy, qz, grip],
     into a ``CartesianPosition`` command + ``target_grip``. (Codec base
     ``WIRE_VERSION`` is 1.)
-  - ``chunked_schedule`` v2 (fps=20): paces inference calls.
 * Model metadata states ``ee_frames`` derived from the same frame
   declaration as the ``change_ee_frame`` component (see M4 note below):
   the platform client compares the metadata frames against the stack's
@@ -48,7 +55,43 @@ v3 example with ``select_observation_fields`` beside the action codec),
   qw, qx, qy, qz (quaternion wxyz, grip point, rig frame);
   ``grip`` scalar in [0, 1]; ``robot_state.status`` scalar. No wrench, no
   images, no task, no joints: the policy is blind and reads none of them.
-* Result: ``{'action': np.float32[8]}``. Grip is a closure scalar in [0, 1].
+* Result: ``[{"action": np.float32[8]}]`` -- a one-element ordered action
+  chunk (M6: the scheduler takes infer's answer as the chunk, a sequence
+  of per-timestep records; a bare dict is iterated as its keys). Grip is a
+  closure scalar in [0, 1].
+
+M6 (2026-12-09): submission d16484aa09d5a8d (M5, filed 2026-12-09 14:19 UTC)
+errored after 1 min, no score, on a client-side answer fault:
+  molmo.lab_v5: ``ValueError('dictionary update sequence element #0 has
+  length 1; 2 is required')`` (failure mail 1a25b34b0d72cb15, 2026-12-09
+  14:28 UTC). Root cause, reproduced locally against the old MolmoSpaces
+  client (positronic 0.4.6) by building the declared stack from its
+  serialized form via ``from_spec`` and driving it end-to-end through
+  ``ExecutionRuntime`` with the real ``PickSession.infer`` as the server:
+  the fault is in ``TrajectoryPlayer.run``
+  (``positronic/policy/processors.py``), ``commands.update(current_wp.
+  commands)``. The schedule takes infer's answer as the chunk -- a
+  ``Sequence[Commands]`` (``InferenceSchedule.run``: ``chunk = call.answer.
+  result()``, then ``TrajectoryMerge.plan(chunk, ...)``) -- and the
+  ``Trajectory`` holds the chunk as-is, so each element becomes one
+  waypoint's commands. M5's server answered a bare dict, ``{"action":
+  <8-vector>}``; iterating a dict yields its KEYS, so the single waypoint's
+  commands were the string ``"action"``, and ``dict.update("action")``
+  raises exactly this ValueError (element #0 is ``"a"``, length 1). The
+  M4/M5 contrast is timing, not field count: M4 errored at step 0 in the
+  observation encode (KeyError on ee_wrench) before any answer was ever
+  produced, so it never reached the player; M5 was the first submission
+  whose observation codec succeeded, so it was the first to reach the
+  answer path and hit this. Fix, per the docs v3 example
+  (``docs/connect-your-model.md``: "Session.infer returns
+  [{...}, ...]", "Return a full ordered chunk"): the server now answers a
+  one-element chunk, ``[{"action": <8-vector>}]``, AND the parallel codec
+  moves after ``chunked_schedule`` in the declared sequence, so it wraps
+  the infer call and decodes the answer into typed commands before the
+  scheduler plays the chunk (``Sequential``: the first component is
+  outermost, the last wraps the infer callable -- "a codec around a
+  callable runs wherever that callable runs"). The pick logic and the
+  three-field observation selection are unchanged.
 
 M5 (2026-12-09): submission 6dec5b237b6677d6 (M4, filed 2026-12-09 12:24 UTC)
 errored after 8 min, no score -- the first run to get past the declaration
@@ -247,6 +290,7 @@ CLIENT_STACK = sequence(
         transform=list(EE_FRAME_TRANSFORM),
         keys=list(EE_FRAME_KEYS),
     ),
+    component("chunked_schedule", version=2, fps=20),
     parallel(
         component(
             "select_observation_fields",
@@ -264,7 +308,6 @@ CLIENT_STACK = sequence(
             rotation_rep="quat",
         ),
     ),
-    component("chunked_schedule", version=2, fps=20),
 )
 
 
@@ -388,7 +431,15 @@ class PickSession(Session):
         action = np.concatenate(
             [self.target_xyz, self.home_quat, np.asarray([self.target_grip], dtype=np.float32)]
         )
-        return {"action": action.astype(np.float32)}
+        # M6: answer a one-element ordered action chunk, not a bare mapping.
+        # The client scheduler (chunked_schedule) takes infer's answer as the
+        # chunk -- a SEQUENCE of per-timestep command records -- and the docs
+        # say "Session.infer returns [{...}, ...]". A bare {"action": ...}
+        # dict is iterated as its keys, so TrajectoryPlayer received the
+        # string "action" as a waypoint command and dict.update() raised
+        # ValueError("dictionary update sequence element #0 has length 1;
+        # 2 is required") -- the M5 molmo.lab_v5 fault.
+        return [{"action": action.astype(np.float32)}]
 
 
 class PickModel(Model):
@@ -399,7 +450,7 @@ class PickModel(Model):
             parameters={},
             metadata={
                 "policy": "twinteleop-scripted-pick",
-                "policy_version": "m5",
+                "policy_version": "m6",
                 # The platform client reads ee_frames from the handshake
                 # metadata and compares them per key against the client
                 # stack's frames (RemotePolicy._server_frames). The two
