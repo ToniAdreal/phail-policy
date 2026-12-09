@@ -1,0 +1,69 @@
+name: PhAIL Eval
+
+on:
+  workflow_dispatch:
+
+jobs:
+  eval:
+    name: Build and evaluate M2 policy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install project requirements, then positronic 0.4.13
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          # positronic 0.4.13 requires positronic-model-server 0.3.16 /
+          # positronic-wire 0.12.10, superseding the 0.3.5 pin in
+          # requirements.txt, so it is installed last on purpose.
+          pip install positronic==0.4.13
+
+      - name: Show installed versions
+        continue-on-error: true
+        run: |
+          python - <<'PY'
+          import importlib.metadata as md
+          for pkg in ("positronic", "positronic-model-server", "positronic-wire"):
+              try:
+                  print(pkg, md.version(pkg))
+              except md.PackageNotFoundError:
+                  print(pkg, "NOT INSTALLED")
+          PY
+
+      - name: Run pick wire test
+        continue-on-error: true
+        run: python test_pick.py
+
+      - name: Docker build policy image
+        continue-on-error: true
+        run: |
+          docker build -t phail-policy:m2 .
+          echo "--- image list ---"
+          docker images --digests phail-policy:m2
+          echo "--- image id ---"
+          docker inspect --format '{{.Id}}' phail-policy:m2
+
+      - name: Show positronic eval help
+        continue-on-error: true
+        run: |
+          positronic eval run --help || positronic eval --help || positronic --help || true
+
+      - name: Attempt eval on competition.sim_stage_2_v5 (strict_v1)
+        continue-on-error: true
+        env:
+          PHAIL_API_KEY: ${{ secrets.PHAIL_API_KEY }}
+          POSITRONIC_API_KEY: ${{ secrets.PHAIL_API_KEY }}
+        run: |
+          if [ -z "$PHAIL_API_KEY" ]; then
+            echo "PHAIL_API_KEY secret is not set; this eval attempt is expected to fail on auth in the first run."
+          fi
+          positronic eval run phail-policy:m2 --dataset competition.sim_stage_2_v5 --strict strict_v1 || \
+          positronic eval run --image phail-policy:m2 --eval-set competition.sim_stage_2_v5 --strict strict_v1 || \
+          echo "eval attempt failed (see output above); exact CLI is documented by the help step"
