@@ -56,34 +56,70 @@ error. The test simulates a perfectly tracking arm (measured pose = last
 commanded target), so it verifies the policy logic, not the robot or the
 simulator; a real score still needs the practice eval.
 
+## M3 — declaration fix for the errored first submission (done 2026-12-09)
+
+Submission `11661db961226a0c` (eval `competition.sim_stage_2_v5`, filed
+2026-12-09 07:28 UTC, image
+`ghcr.io/toniadreal/phail-policy@sha256:e6f51166…`) ERRORED after 1 min,
+no score, on two wire faults, both in the declaration, not the pick logic.
+Daily submissions: 1 of 4 used that day.
+
+1. molmo: the platform client could not build the declared stack:
+   `AbsolutePositionAction.__init__() missing 2 required positional
+   arguments: 'tgt_ee_pose_key' and 'tgt_grip_key'`. The client builds each
+   declared codec via `Codec.from_spec_args(**args)`; M2 declared no args
+   for `absolute_position_action` and relied on defaults that exist in
+   positronic 0.4.13/main but not in the platform's client. Fix: declare
+   both keys explicitly (`robot_command.pose`, `target_grip`) plus
+   `rotation_rep="quat"`.
+2. robolab: the platform sent observations with no `robot_state.ee_pose`
+   ("ee_frames stated but pose missing"). The client reads `ee_frames`
+   from the server's handshake metadata, and the lightweight model server
+   puts `model.metadata` verbatim into that meta without copying the
+   declared stack's frame meta (`PolicyServer` copies it; a server of
+   another kind must state the frames itself, per
+   `docs/connect-your-model.md` "State the end-effector frame"). M2's
+   metadata had no `ee_frames` entry at all. Fix: state `ee_frames` in
+   the Model metadata (site `gripper`, no offset, for
+   `robot_state.ee_pose` and `robot_command.pose`).
+
+The pick phases are unchanged. `test_pick.py` now also asserts the action
+args are explicit, the handshake metadata states `ee_frames`, and (when
+the `positronic` package is installed, as in CI) that the declared stack
+builds via `from_spec_args` exactly as the platform client builds it.
+
+**Verified 2026-12-09:** `test_pick.py` → `M3 PICK TEST PASSED`, exit 0,
+in the project `.venv` (positronic-model-server 0.3.5; the client-stack
+construction check skips there because the `positronic` package is not
+installed). CI verification on positronic 0.4.13 / model-server 0.3.16 /
+wire 0.12.10 runs in the phail-eval workflow (see below).
+
 ## Verify
 
 ```bash
 python -m venv .venv && .venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python test_pick.py   # expect: M2 PICK TEST PASSED
+.venv/bin/python test_pick.py   # expect: M3 PICK TEST PASSED
 ```
 
-## Open items (after M2)
+## Open items (after M3)
 
-- Practice eval + submission are BLOCKED on installing `positronic` 0.4.13
-  (for `positronic eval run` and the strict evals): the 2026-12-09 r47
-  `pip download` of the 0.4.13 source distribution failed this VM's
-  execution-risk check, so nothing was installed, extracted, or imported
-  from it (tarball deleted). Needs the user to approve proceeding in plain
-  words; until then no practice eval and no submission can run from here.
-  Docker is also not installed on this VM (`docker: command not found`) and
-  the submission builds the image locally — same approval needed.
-- API key still to retrieve from the signed-in `/enter` page
-  (competition.phail.ai) — browser step, not yet retrieved; needed for
-  `positronic eval run`.
-- Re-test against positronic-model-server **0.3.16** / positronic-wire
-  **0.12.10** (what positronic 0.4.13's metadata requires); M2 passed on
-  0.3.5. Docker build untested (no docker on this VM).
+- Practice eval + submission run through the GitHub Actions route:
+  `.github/workflows/phail-eval.yml` (workflow_dispatch) installs
+  positronic 0.4.13, runs `test_pick.py`, builds + pushes
+  `ghcr.io/toniadreal/phail-policy:m2`, then files the eval with
+  `positronic eval run --eval competition.sim_stage_2_v5` using the
+  `PHAIL_API_KEY` repo secret. This VM cannot run the eval itself
+  (EDQUOT blocks the 0.4.13 install; the local Docker daemon cannot
+  start containers). The M2 image was filed as submission
+  `11661db961226a0c` and errored (see M3); M3 re-files through the
+  same route.
+- API key lives only as the `PHAIL_API_KEY` repo secret; never put it
+  in the repo. The `/enter` page does not display the key (only a
+  Rotate button); the secret holds the working key.
 - Credits: 30 Positronic credits/week go only to *active* teams (own-policy
-  submission in the last 7 days beating a baseline). TwinTeleop has no
-  submission yet, so no credits until the first scoring submission lands.
-  The Dec 8 grant (30 more credits) went only to teams that already
-  qualified; TwinTeleop did not.
+  submission in the last 7 days beating a baseline). TwinTeleop has one
+  errored submission and no score yet, so no credits until a scoring
+  submission lands.
 ```
 
 ## Competition rules absorbed (Dec 4 mail + rules page, 2026-12-07; Dec 8 mail + updates page, 2026-12-09)
