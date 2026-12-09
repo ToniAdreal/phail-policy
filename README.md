@@ -91,8 +91,18 @@ builds via `from_spec_args` exactly as the platform client builds it.
 **Verified 2026-12-09:** `test_pick.py` → `M3 PICK TEST PASSED`, exit 0,
 in the project `.venv` (positronic-model-server 0.3.5; the client-stack
 construction check skips there because the `positronic` package is not
-installed). CI verification on positronic 0.4.13 / model-server 0.3.16 /
-wire 0.12.10 runs in the phail-eval workflow (see below).
+installed) and in CI on positronic 0.4.13 / model-server 0.3.16 /
+wire 0.12.10 (workflow run 48286312655: the construction check ran and
+passed there, `client-stack construction OK`).
+
+Re-filed 2026-12-09 10:58 UTC as submission `6ce148e494fb1093`
+(image `ghcr.io/toniadreal/phail-policy@sha256:c798febb…`, workflow run
+48286312655): the platform accepted it as `pending` -- the M2 submission
+had errored within a minute, so the declaration faults are fixed at
+least as far as stack construction and the first observation go. The
+score is still awaited: the platform mails the eval outcome, and
+`positronic eval list` will show it once the run finishes. Daily
+submissions 2 of 4 used on Dec 9.
 
 ## Verify
 
@@ -111,8 +121,9 @@ python -m venv .venv && .venv/bin/python -m pip install -r requirements.txt
   `PHAIL_API_KEY` repo secret. This VM cannot run the eval itself
   (EDQUOT blocks the 0.4.13 install; the local Docker daemon cannot
   start containers). The M2 image was filed as submission
-  `11661db961226a0c` and errored (see M3); M3 re-files through the
-  same route.
+  `11661db961226a0c` and errored (see M3); M3 re-filed as submission
+  `6ce148e494fb1093`, pending at filing, result awaited from the
+  platform.
 - API key lives only as the `PHAIL_API_KEY` repo secret; never put it
   in the repo. The `/enter` page does not display the key (only a
   Rotate button); the secret holds the working key.
