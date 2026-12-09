@@ -1,4 +1,4 @@
-"""TwinTeleop PhAIL scripted pick policy server -- M4 (Cartesian blind pick).
+"""TwinTeleop PhAIL scripted pick policy server -- M5 (Cartesian blind pick).
 
 Speaks the Positronic policy API (protocol v3) on port 8000 with no arguments,
 per the Physical AI Competition rules (competition.phail.ai/rules):
@@ -26,10 +26,12 @@ v3 example with ``select_observation_fields`` beside the action codec),
     ``robot_command``.
   - ``select_observation_fields`` v1 in parallel with the action codec:
     the client sends the server exactly the fields the policy reads
-    (``robot_state.ee_pose``, ``robot_state.ee_wrench``,
-    ``robot_state.status``, ``grip``), identity mapping, nothing else.
-    Without an observation codec the client sends no observation fields
-    at all (platform mail 2026-12-09 09:05 UTC).
+    (``robot_state.ee_pose``, ``robot_state.status``, ``grip``), identity
+    mapping, nothing else. Without an observation codec the client sends
+    no observation fields at all (platform mail 2026-12-09 09:05 UTC).
+    ``robot_state.ee_wrench`` is NOT selected: the MolmoSpaces client
+    sends no such key (M5 note below), and selecting it raises KeyError
+    in the client's encode.
   - ``absolute_position_action`` v1 (``tgt_ee_pose_key`` =
     ``robot_command.pose``, ``tgt_grip_key`` = ``target_grip``,
     ``rotation_rep`` = quat, declared explicitly): decodes the server's
@@ -44,10 +46,32 @@ v3 example with ``select_observation_fields`` beside the action codec),
   difference, so the two must be identical.
 * Observation keys the server receives: ``robot_state.ee_pose`` (7,) x, y, z,
   qw, qx, qy, qz (quaternion wxyz, grip point, rig frame);
-  ``robot_state.ee_wrench`` (6,) fx, fy, fz, tx, ty, tz; ``grip`` scalar in
-  [0, 1]; ``robot_state.status`` scalar. No images, no task, no joints: the
-  policy is blind and reads none of them.
+  ``grip`` scalar in [0, 1]; ``robot_state.status`` scalar. No wrench, no
+  images, no task, no joints: the policy is blind and reads none of them.
 * Result: ``{'action': np.float32[8]}``. Grip is a closure scalar in [0, 1].
+
+M5 (2026-12-09): submission 6dec5b237b6677d6 (M4, filed 2026-12-09 12:24 UTC)
+errored after 8 min, no score -- the first run to get past the declaration
+checks and execute real episodes -- on one observation fault:
+  molmo.lab_v5: ``KeyError('robot_state.ee_wrench')`` (failure mail
+  1a25acac9044bc17, 2026-12-09 12:32 UTC; only the molmo.lab_v5 part is
+  named). Root cause, read from the official sources:
+  ``SelectObservationFields.encode`` is a plain dict lookup,
+  ``{name: data[source] for name, source in mapping.items()}``
+  (``positronic/policy/codecs/observation.py``), so selecting a field the
+  client does not send raises KeyError in the client's encode. And the
+  docs table (``docs/connect-your-model.md``) says of ``ee_wrench``:
+  "An arm that does not measure the wrench sends no such key" -- the
+  MolmoSpaces lab simulator evidently measures no wrench, so it sends no
+  such key. M4's mapping assumed the table's Franka-rig rows were
+  guaranteed; that assumption was wrong for the wrench. Fix: drop
+  ``robot_state.ee_wrench`` from the observation codec selection (three
+  fields remain: ee_pose, status, grip -- all unconditional per the docs:
+  the pose is sent once the frame is stated, status "comes on every
+  sample whatever the status", grip is a plain scalar row) and replace
+  wrench contact detection with a fixed-depth descent: DESCEND now runs
+  to the floor (start_z - 0.25 m) unconditionally. The pick phases are
+  otherwise unchanged.
 
 M4 (2026-12-09): submission 6ce148e494fb1093 (M3, filed 2026-12-09 10:58 UTC)
 errored, no score, on two declaration faults -- one new, one the root cause
@@ -118,11 +142,12 @@ M2 policy: BLIND CARTESIAN PICK. It is honest about what it does not know:
 no perception runs on this server, so the object position is unknown and the
 arm descends vertically from wherever the episode starts it, closes the
 gripper, and lifts. It scores only when the task object sits under the start
-pose. Phases, driven by the live ``ee_pose`` and ``ee_wrench``:
+pose. Phases, driven by the live ``ee_pose``:
   APPROACH: hold the start pose ~1 s (20 calls) so the arm settles.
   DESCEND: step the target down 0.01 m/call, keeping x/y/quaternion at the
-    start pose, until contact (wrench force norm > 10 N) or the floor
-    (start_z - 0.25 m).
+    start pose, until the floor (start_z - 0.25 m). M5 removed the
+    wrench-force contact stop: the MolmoSpaces client sends no
+    ``robot_state.ee_wrench`` (see M5 note), so the descent is fixed-depth.
   CLOSE: hold position, grip -> 0.90 (lab gripper fully closed ~0.90, per the
     Dec 2 organiser mail), for 10 calls.
   LIFT: step the target up 0.01 m/call to start_z + 0.05 m, grip held 0.90.
@@ -162,8 +187,11 @@ CLOSE_CALLS = 10         # ~0.5 s to let the gripper finish closing
 DESCEND_STEP = 0.01      # m per call (0.20 m/s at 20 fps)
 LIFT_STEP = 0.01         # m per call
 DESCEND_MAX = 0.25       # m below the start height, hard floor
+FLOOR_EPS = 1e-6         # m tolerance on the floor check: float32
+                         # accumulation over 25 steps of 0.01 m can leave the
+                         # measured z a hair above the computed floor, so an
+                         # exact <= would descend one step too far
 LIFT_HEIGHT = 0.05       # m above the start height at the end of LIFT
-CONTACT_FORCE_N = 10.0   # |wrench force| above this counts as contact
 GRIP_CLOSED = 0.90       # lab gripper fully closed at ~0.90 (Dec 2 mail)
 GRIP_OPEN = 0.0
 MAX_STEP = 0.02          # m per call, hard cap on target motion
@@ -196,12 +224,17 @@ def _ee_frames():
 # Fields the pick policy reads. The observation codec selects exactly these
 # (identity mapping, so the server code keeps reading the same keys) and the
 # client sends nothing else: no images, no task, no joints. Selecting a
-# field the rig does not send would raise KeyError in the client's encode,
-# so this mapping names only fields the wire contract guarantees for a
-# Franka rig (docs/connect-your-model.md observation table).
+# field a client does not send raises KeyError in the client's encode, so
+# this mapping names only fields the wire contract guarantees for every
+# client (docs/connect-your-model.md observation table): the pose, sent
+# once the frame is stated; status, which "comes on every sample whatever
+# the status"; grip, a plain scalar row. robot_state.ee_wrench is
+# deliberately NOT here: the docs say "An arm that does not measure the
+# wrench sends no such key", and the MolmoSpaces lab client sends none --
+# selecting it errored the M4 submission (KeyError, failure mail
+# 1a25acac9044bc17). The policy reads no wrench anywhere now.
 OBSERVATION_FIELDS = {
     "robot_state.ee_pose": "robot_state.ee_pose",
-    "robot_state.ee_wrench": "robot_state.ee_wrench",
     "robot_state.status": "robot_state.status",
     "grip": "grip",
 }
@@ -255,20 +288,6 @@ def _grip(observation):
     except (ValueError, TypeError, IndexError):
         return 0.0
     return min(max(grip, 0.0), 1.0) if np.isfinite(grip) else 0.0
-
-
-def _force_norm(observation):
-    """Norm of the EE wrench force (N), or 0.0 when the key is absent."""
-    raw = observation.get("robot_state.ee_wrench")
-    if raw is None:
-        return 0.0
-    try:
-        wrench = np.asarray(raw, dtype=np.float32).reshape(6)
-    except (ValueError, TypeError):
-        return 0.0
-    if not np.all(np.isfinite(wrench)):
-        return 0.0
-    return float(np.linalg.norm(wrench[:3]))
 
 
 class PickSession(Session):
@@ -341,9 +360,11 @@ class PickSession(Session):
                 self._set_phase(DESCEND)
         elif self.phase == DESCEND:
             self.target_grip = GRIP_OPEN
-            contact = _force_norm(observation) > CONTACT_FORCE_N
+            # Fixed-depth descent: no wrench contact stop (M5 -- the
+            # MolmoSpaces client sends no robot_state.ee_wrench, so the
+            # policy cannot sense contact; it descends to the floor).
             floor = self.home_xyz[2] - DESCEND_MAX
-            if contact or measured_xyz[2] <= floor:
+            if measured_xyz[2] <= floor + FLOOR_EPS:
                 self._set_phase(CLOSE)
             else:
                 goal = self.target_xyz.copy()
@@ -378,7 +399,7 @@ class PickModel(Model):
             parameters={},
             metadata={
                 "policy": "twinteleop-scripted-pick",
-                "policy_version": "m4",
+                "policy_version": "m5",
                 # The platform client reads ee_frames from the handshake
                 # metadata and compares them per key against the client
                 # stack's frames (RemotePolicy._server_frames). The two

@@ -1,4 +1,4 @@
-"""Local wire test for the PhAIL scripted pick policy server (M4).
+"""Local wire test for the PhAIL scripted pick policy server (M5).
 
 No simulator, no GPU, no network: starts the server in-process on an
 ephemeral port and drives it with the raw WebSocket client wire from
@@ -16,39 +16,44 @@ Checks:
    parallel with absolute_position_action v1, chunked_schedule v2);
 2. APPROACH holds the start pose with the gripper open for 20 calls;
 3. DESCEND lowers z by exactly 0.01 m/call, keeps x/y/quaternion, grip open,
-   and stops on a wrench-force contact spike (next call the grip closes);
+   and runs all the way to the floor (start_z - 0.25 m): M5 has no
+   wrench-force contact stop, because the MolmoSpaces client sends no
+   ``robot_state.ee_wrench``;
 4. CLOSE holds position with grip 0.90 for 10 calls;
 5. LIFT raises z by 0.01 m/call to start_z + 0.05 with grip held 0.90, then
    HOLD keeps the lifted pose;
-6. without contact, DESCEND stops at the floor (start_z - 0.25 m) and never
-   goes below it; a faulted arm (status 3) holds its target;
+6. a faulted arm (status 3) holds its target, and DESCEND never goes below
+   the floor;
 7. every action is 8-D float32 [x, y, z, qw, qx, qy, qz, grip], finite, grip
    in [0, 1], served within 15 s;
 8. two parallel sessions keep independent state (different start poses);
 9. an observation with no ee_pose fails loudly (error message, no wild
    Cartesian target) and a clean end_session handshake and server shutdown;
-10. (M4) the declared action args are explicit (tgt_ee_pose_key,
+10. (M5) the declared action args are explicit (tgt_ee_pose_key,
     tgt_grip_key, rotation_rep), the handshake metadata states ee_frames
     derived from the same frame declaration as the stack (all three stack
     keys, site gripper, identity offset -- the M3 site-only entries differed
     from the stack's site+offset entries and errored), and the stack carries
     select_observation_fields in parallel with the action codec with exactly
-    the mapping the policy reads;
-11. (M4) the declared stack builds as the platform client builds it: each
+    the mapping the policy reads -- three fields, no ee_wrench (the M4
+    submission errored on KeyError('robot_state.ee_wrench') because the
+    MolmoSpaces client sends no such key);
+11. (M5) the declared stack builds as the platform client builds it: each
     codec from its spec args (``Codec.from_spec_args``). Skipped when the
     ``positronic`` package is not installed (local venv); the CI workflow
     installs positronic 0.4.13, so it runs there.
-12. (M4) the whole declared stack builds via ``positronic.policy.spec.
+12. (M5) the whole declared stack builds via ``positronic.policy.spec.
     from_spec`` -- the function the platform client itself calls -- and the
     platform's own metadata check (``RemotePolicy._server_frames``) passes
     on the handshake metadata against the built stack's frames. Skipped
     without the ``positronic`` package.
-13. (M4) a full pick runs on a MINIMAL observation carrying only the four
-    fields the observation codec selects (ee_pose, ee_wrench, status, grip):
-    the policy must not depend on any field the client will not send.
-14. (M4) ``SelectObservationFields`` built from the declared mapping encodes
-    a full raw rig observation to exactly the four selected fields, identity
-    keys. Skipped without the ``positronic`` package.
+13. (M5) a full pick runs on a MINIMAL observation carrying only the three
+    fields the observation codec selects (ee_pose, status, grip) -- no
+    ee_wrench anywhere: the policy must not depend on any field a client
+    will not send.
+14. (M5) ``SelectObservationFields`` built from the declared mapping encodes
+    a full raw rig observation to exactly the three selected fields,
+    identity keys. Skipped without the ``positronic`` package.
 
 Run: ``python test_pick.py`` (exit 0 = pass). Needs the venv in this dir:
 ``python -m venv .venv && .venv/bin/python -m pip install -r requirements.txt``.
@@ -77,15 +82,15 @@ EXPECTED_EE_FRAMES = {
 }
 
 
-def _synthetic_observation(pose, grip=0.0, wrench=None, status=0):
+def _synthetic_observation(pose, grip=0.0, status=0):
+    """A raw rig observation as the client would send it -- deliberately
+    WITHOUT robot_state.ee_wrench: the MolmoSpaces client sends no such
+    key, and the M5 policy must never depend on it."""
     return {
         "task": "Pick up the cup",
         "robot_state.q": np.zeros(7, dtype=np.float32),
         "robot_state.dq": np.zeros(7, dtype=np.float32),
         "robot_state.ee_pose": np.asarray(pose, dtype=np.float32),
-        "robot_state.ee_wrench": np.asarray(
-            wrench if wrench is not None else [0.0] * 6, dtype=np.float32
-        ),
         "robot_state.status": np.int64(status),
         "grip": np.float32(grip),
         "image.wrist": np.zeros((2, 2, 3), dtype=np.uint8),
@@ -94,14 +99,11 @@ def _synthetic_observation(pose, grip=0.0, wrench=None, status=0):
     }
 
 
-def _minimal_observation(pose, grip=0.0, wrench=None, status=0):
+def _minimal_observation(pose, grip=0.0, status=0):
     """Exactly what the client sends after the observation codec selects:
-    only the four fields in OBSERVATION_FIELDS, identity keys."""
+    only the three fields in OBSERVATION_FIELDS, identity keys."""
     return {
         "robot_state.ee_pose": np.asarray(pose, dtype=np.float32),
-        "robot_state.ee_wrench": np.asarray(
-            wrench if wrench is not None else [0.0] * 6, dtype=np.float32
-        ),
         "robot_state.status": np.int64(status),
         "grip": np.float32(grip),
     }
@@ -190,7 +192,7 @@ def main():
     print("handshake OK: protocol v3, stack change_ee_frame v2 + par(select_observation_fields v1, "
           "absolute_position_action v1) + chunked_schedule v2")
 
-    # 10. (M4) The declared action args are explicit, the handshake metadata
+    # 10. (M5) The declared action args are explicit, the handshake metadata
     # states ee_frames derived from the stack's own frame declaration, and
     # the observation codec selects exactly the policy's fields.
     action_args = par_by_name["absolute_position_action"]["args"]
@@ -202,12 +204,13 @@ def main():
     select_args = par_by_name["select_observation_fields"]["args"]
     assert select_args["mapping"] == OBSERVATION_FIELDS, select_args
     assert set(OBSERVATION_FIELDS) == {
-        "robot_state.ee_pose", "robot_state.ee_wrench", "robot_state.status", "grip",
+        "robot_state.ee_pose", "robot_state.status", "grip",
     }, OBSERVATION_FIELDS
+    assert "robot_state.ee_wrench" not in OBSERVATION_FIELDS, OBSERVATION_FIELDS
     print("declaration OK: action args explicit, ee_frames derived with offsets, "
-          "observation codec selects exactly the policy's four fields")
+          "observation codec selects exactly the policy's three fields (no wrench)")
 
-    # 11. (M4) The declared stack builds as the platform client builds it:
+    # 11. (M5) The declared stack builds as the platform client builds it:
     # each codec from its spec args. Skipped when the positronic package
     # is not installed (local venv); CI installs positronic 0.4.13.
     try:
@@ -224,7 +227,7 @@ def main():
         print("client-stack construction OK: AbsolutePositionAction + ChangeEEFrame build from the declaration, "
               "codec meta ee_frames identical to handshake metadata")
 
-    # 12. (M4) The whole declared stack builds via from_spec -- the function
+    # 12. (M5) The whole declared stack builds via from_spec -- the function
     # the platform client itself calls -- and the platform's own metadata
     # check passes on the handshake metadata against the built stack.
     try:
@@ -243,8 +246,8 @@ def main():
         print("full-stack build OK: from_spec builds the declared stack, "
               "_server_frames passes, merged frames identical")
 
-    # 14. (M4) The declared observation codec encodes a full raw rig
-    # observation to exactly the four selected fields, identity keys.
+    # 14. (M5) The declared observation codec encodes a full raw rig
+    # observation to exactly the three selected fields, identity keys.
     try:
         from positronic.policy.codecs import SelectObservationFields
     except ImportError:
@@ -255,15 +258,15 @@ def main():
         assert set(encoded) == set(OBSERVATION_FIELDS), encoded
         for name in OBSERVATION_FIELDS:
             np.testing.assert_array_equal(encoded[name], _synthetic_observation(HOME)[name])
-        print("observation-codec encode OK: full raw observation -> exactly the four selected fields")
+        print("observation-codec encode OK: full raw observation -> exactly the three selected fields")
 
     # Drive the episode with perfect tracking: measured pose = last target.
     measured = HOME.copy()
     grip = 0.0
 
-    def call(wrench=None, status=0):
+    def call(status=0):
         nonlocal measured, grip
-        answer = first.infer(_synthetic_observation(measured, grip=grip, wrench=wrench, status=status))
+        answer = first.infer(_synthetic_observation(measured, grip=grip, status=status))
         action = _action(answer)
         measured = action[:7].copy()
         grip = float(action[7])
@@ -276,9 +279,10 @@ def main():
         np.testing.assert_allclose(action[7], 0.0, atol=1e-6)
     print("approach OK: 20 calls holding start pose, grip open")
 
-    # 3. DESCEND: 0.01 m/call down, x/y/quaternion fixed, grip open.
+    # 3. DESCEND: 0.01 m/call down, x/y/quaternion fixed, grip open, all the
+    # way to the floor (start_z - 0.25 = 0.10). No wrench contact stop in M5.
     prev_z = HOME[2]
-    for i in range(10):
+    for i in range(25):
         action = call()
         np.testing.assert_allclose(action[0], HOME[0], atol=1e-6)
         np.testing.assert_allclose(action[1], HOME[1], atol=1e-6)
@@ -286,18 +290,18 @@ def main():
         np.testing.assert_allclose(action[3:7], HOME[3:7], atol=1e-6)
         np.testing.assert_allclose(action[7], 0.0, atol=1e-6)
         prev_z = float(action[2])
-    assert abs(prev_z - 0.25) < 1e-6, prev_z
-    print("descend OK: 10 calls, z 0.35 -> 0.25, 0.01 m/call, grip open")
+    assert abs(prev_z - 0.10) < 1e-6, prev_z
+    print("descend OK: 25 calls, z 0.35 -> 0.10, 0.01 m/call, grip open")
 
-    # Contact spike: this call transitions to CLOSE (grip still open), the
+    # At the floor this call transitions to CLOSE (grip still open), the
     # next call closes the gripper to 0.90.
-    action = call(wrench=[0.0, 0.0, -15.0, 0.0, 0.0, 0.0])
+    action = call()
     np.testing.assert_allclose(action[2], prev_z, atol=1e-6)
     np.testing.assert_allclose(action[7], 0.0, atol=1e-6)
     action = call()
     np.testing.assert_allclose(action[2], prev_z, atol=1e-6)
     np.testing.assert_allclose(action[7], 0.90, atol=1e-6)
-    print("contact stop OK: wrench spike halts descend, grip closes to 0.90")
+    print("floor stop OK: descend ends at start_z - 0.25, grip closes to 0.90")
 
     # 4. CLOSE: 9 more calls holding position, grip 0.90.
     for i in range(9):
@@ -307,7 +311,7 @@ def main():
     print("close OK: 10 calls holding position, grip 0.90")
 
     # 5. LIFT: 0.01 m/call up to start_z + 0.05 = 0.40, grip held 0.90.
-    for i in range(15):
+    for i in range(30):
         action = call()
         np.testing.assert_allclose(action[2], prev_z + 0.01, atol=1e-6)
         np.testing.assert_allclose(action[7], 0.90, atol=1e-6)
@@ -316,18 +320,18 @@ def main():
     action = call()
     np.testing.assert_allclose(action[2], 0.40, atol=1e-6)
     np.testing.assert_allclose(action[7], 0.90, atol=1e-6)
-    print("lift+hold OK: z 0.25 -> 0.40, 0.01 m/call, grip held 0.90")
+    print("lift+hold OK: z 0.10 -> 0.40, 0.01 m/call, grip held 0.90")
 
-    # 6. Second session: descend to the floor without contact, fault holds.
+    # 6. Second session: descend to the floor, fault holds.
     second = Peer(connect())
     assert second.session_id != first.session_id
     home2 = np.array([0.30, 0.10, 0.30, 1.0, 0.0, 0.0, 0.0], dtype=np.float32)
     measured2 = home2.copy()
     grip2 = 0.0
 
-    def call2(wrench=None, status=0):
+    def call2(status=0):
         nonlocal measured2, grip2
-        answer = second.infer(_synthetic_observation(measured2, grip=grip2, wrench=wrench, status=status))
+        answer = second.infer(_synthetic_observation(measured2, grip=grip2, status=status))
         action = _action(answer)
         measured2 = action[:7].copy()
         grip2 = float(action[7])
@@ -366,7 +370,7 @@ def main():
     assert protocol.ERROR in answer, answer
     print("missing-pose OK: server errors instead of commanding blind")
 
-    # 13. (M4) A full pick on a MINIMAL observation: only the four fields
+    # 13. (M5) A full pick on a MINIMAL observation: only the three fields
     # the observation codec selects. This is what the client actually sends.
     fourth = Peer(connect())
     assert fourth.session_id not in (first.session_id, second.session_id, third.session_id)
@@ -374,9 +378,9 @@ def main():
     measured4 = home4.copy()
     grip4 = 0.0
 
-    def call4(wrench=None, status=0):
+    def call4(status=0):
         nonlocal measured4, grip4
-        answer = fourth.infer(_minimal_observation(measured4, grip=grip4, wrench=wrench, status=status))
+        answer = fourth.infer(_minimal_observation(measured4, grip=grip4, status=status))
         action = _action(answer)
         measured4 = action[:7].copy()
         grip4 = float(action[7])
@@ -387,17 +391,20 @@ def main():
         np.testing.assert_allclose(action[:7], home4, atol=1e-6)
         np.testing.assert_allclose(action[7], 0.0, atol=1e-6)
     prev_z = home4[2]
-    for i in range(10):  # descend
+    for i in range(25):  # descend to the floor (home_z - 0.25 = 0.15)
         action = call4()
         np.testing.assert_allclose(action[2], prev_z - 0.01, atol=1e-6)
         prev_z = float(action[2])
-    action = call4(wrench=[0.0, 0.0, -12.0, 0.0, 0.0, 0.0])  # contact -> CLOSE
+    assert abs(prev_z - 0.15) < 1e-6, prev_z
+    action = call4()  # at the floor -> CLOSE, grip still open
+    np.testing.assert_allclose(action[2], prev_z, atol=1e-6)
+    np.testing.assert_allclose(action[7], 0.0, atol=1e-6)
     action = call4()
     np.testing.assert_allclose(action[7], 0.90, atol=1e-6)
     for i in range(9):  # close
         action = call4()
         np.testing.assert_allclose(action[7], 0.90, atol=1e-6)
-    for i in range(15):  # lift to start_z + 0.05 = 0.45
+    for i in range(30):  # lift to start_z + 0.05 = 0.45
         action = call4()
         np.testing.assert_allclose(action[2], prev_z + 0.01, atol=1e-6)
         prev_z = float(action[2])
@@ -405,7 +412,7 @@ def main():
     action = call4()
     np.testing.assert_allclose(action[2], 0.45, atol=1e-6)
     np.testing.assert_allclose(action[7], 0.90, atol=1e-6)
-    print("minimal-observation pick OK: full pick on ee_pose + ee_wrench + status + grip only")
+    print("minimal-observation pick OK: full pick on ee_pose + status + grip only")
 
     first.close()
     second.close()
@@ -415,7 +422,7 @@ def main():
     thread.join(10)
     assert not thread.is_alive(), "server thread did not stop"
     assert not errors, errors
-    print("M4 PICK TEST PASSED")
+    print("M5 PICK TEST PASSED")
 
 
 if __name__ == "__main__":

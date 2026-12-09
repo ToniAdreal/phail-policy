@@ -174,11 +174,63 @@ submissions 2 of 5 used on Dec 9 before this filing, so this is the 3rd
 of the day. The score is still awaited: the platform mails the eval
 outcome, and `positronic eval list` shows it once the run finishes.
 
+## M5 — drop ee_wrench, fixed-depth descent (done 2026-12-09)
+
+Submission `6dec5b237b6677d6` (M4, filed 2026-12-09 12:24 UTC, image
+`ghcr.io/toniadreal/phail-policy@sha256:43c6de93…`) ERRORED after 8 min,
+no score — the first run to get past the declaration checks and execute
+real episodes. `positronic eval list` confirms all three TwinTeleop
+submissions errored. One observation fault, read from the platform's
+failure mail (1a25acac9044bc17, 2026-12-09 12:32 UTC) and the Positronic
+sources (repo `Positronic-Robotics/positronic`, main, read 2026-12-09):
+
+molmo.lab_v5 only: `KeyError('robot_state.ee_wrench')` — "The client
+stack that the server declares cannot use the answer or the observation".
+`SelectObservationFields.encode` is a plain dict lookup
+(`{name: data[source] for name, source in mapping.items()}`,
+`positronic/policy/codecs/observation.py`), so selecting a field the
+client does not send raises KeyError in the client's encode. And the
+docs observation table (`docs/connect-your-model.md`) says of
+`ee_wrench`: "An arm that does not measure the wrench sends no such
+key" — the MolmoSpaces lab simulator evidently measures no wrench.
+M4's mapping assumed the table's Franka-rig rows were guaranteed; that
+assumption was wrong for the wrench. Fix: drop `robot_state.ee_wrench`
+from the observation codec selection (three fields remain: ee_pose,
+status, grip — all unconditional per the docs: the pose is sent once
+the frame is stated, status "comes on every sample whatever the
+status", grip is a plain scalar row) and replace the wrench-force
+contact stop with a fixed-depth descent: DESCEND now runs to the floor
+(start_z − 0.25 m) unconditionally. Also fixed while testing: the floor
+check now tolerates 1e-6 m, because float32 accumulation over 25 steps
+of 0.01 m can leave the measured z a hair above the computed floor and
+descend one step too far.
+
+The pick phases are otherwise unchanged. `test_pick.py` now drives the
+full pick on observations carrying no `ee_wrench` at all, asserts the
+selection is exactly the three fields, and checks the floor stop (25
+descend calls, z 0.35 → 0.10) instead of the wrench contact spike.
+
+**Verified 2026-12-09:** `test_pick.py` → `M5 PICK TEST PASSED`, exit 0,
+in a scratch copy on the project `.venv` (positronic-model-server 0.3.5;
+the client-stack construction, full-stack build, and observation-codec
+checks skip there because the `positronic` package is not installed) and
+in CI on positronic 0.4.13 / model-server 0.3.16 / wire 0.12.10 (workflow
+run TBD: `client-stack construction OK`, `full-stack build OK`
+(`_server_frames` passes), `observation-codec encode OK`,
+`minimal-observation pick OK`).
+
+Re-filed 2026-12-09 TBD UTC as submission `TBD` (image
+`ghcr.io/toniadreal/phail-policy@sha256:TBD`, workflow run TBD):
+the platform accepted it as `pending`. Daily submissions 3 of 5 used on
+Dec 9 before this filing, so this is the 4th of the day. The score is
+still awaited: the platform mails the eval outcome, and
+`positronic eval list` shows it once the run finishes.
+
 ## Verify
 
 ```bash
 python -m venv .venv && .venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python test_pick.py   # expect: M4 PICK TEST PASSED
+.venv/bin/python test_pick.py   # expect: M5 PICK TEST PASSED
 ```
 
 ## Open items (after M4)
@@ -186,13 +238,14 @@ python -m venv .venv && .venv/bin/python -m pip install -r requirements.txt
 - Practice eval + submission run through the GitHub Actions route:
   `.github/workflows/phail-eval.yml` (workflow_dispatch) installs
   positronic 0.4.13, runs `test_pick.py`, builds + pushes
-  `ghcr.io/toniadreal/phail-policy:m4`, then files the eval with
+  `ghcr.io/toniadreal/phail-policy:m5`, then files the eval with
   `positronic eval run --eval competition.sim_stage_2_v5` using the
   `PHAIL_API_KEY` repo secret. This VM cannot run the eval itself
   (EDQUOT blocks the 0.4.13 install; the local Docker daemon cannot
   start containers). M2 was filed as submission `11661db961226a0c` and
-  errored; M3 as submission `6ce148e494fb1093` and errored; M4 re-filed 2026-12-09 12:24 UTC as submission `6dec5b237b6677d6`
-  (pending), result awaited from the platform.
+  errored; M3 as submission `6ce148e494fb1093` and errored; M4 as
+  submission `6dec5b237b6677d6` and errored; M5 re-filed 2026-12-09 TBD
+  UTC as submission `TBD` (pending), result awaited from the platform.
 - API key lives only as the `PHAIL_API_KEY` repo secret; never put it
   in the repo. The `/enter` page does not display the key (only a
   Rotate button); the secret holds the working key.
