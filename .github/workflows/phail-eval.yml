@@ -73,7 +73,7 @@ jobs:
       - name: Try to make the GHCR package public
         continue-on-error: true
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           gh api --method PATCH user/packages/container/phail-policy \
             -f visibility=public \
@@ -82,10 +82,11 @@ jobs:
 
       - name: File eval on competition.sim_stage_2_v5
         env:
+          POSITRONIC_PLATFORM_API_KEY: ${{ secrets.PHAIL_API_KEY }}
           PHAIL_API_KEY: ${{ secrets.PHAIL_API_KEY }}
           POSITRONIC_API_KEY: ${{ secrets.PHAIL_API_KEY }}
         run: |
-          if [ -z "$PHAIL_API_KEY" ]; then
+          if [ -z "$POSITRONIC_PLATFORM_API_KEY" ]; then
             echo "PHAIL_API_KEY secret is not set; the eval is expected to fail on auth."
           fi
           positronic eval run --policy-image ghcr.io/toniadreal/phail-policy:m2 --eval competition.sim_stage_2_v5
@@ -94,8 +95,9 @@ jobs:
         if: always()
         continue-on-error: true
         env:
+          POSITRONIC_PLATFORM_API_KEY: ${{ secrets.PHAIL_API_KEY }}
           PHAIL_API_KEY: ${{ secrets.PHAIL_API_KEY }}
           POSITRONIC_API_KEY: ${{ secrets.PHAIL_API_KEY }}
         run: |
-          positronic eval status || positronic eval list || \
-            echo "eval status/listing not supported by this CLI; skipping"
+          positronic eval list || \
+            echo "eval listing not supported by this CLI; skipping"
