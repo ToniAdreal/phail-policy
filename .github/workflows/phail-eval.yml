@@ -3,6 +3,10 @@ name: PhAIL Eval
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+  packages: write
+
 jobs:
   eval:
     name: Build and evaluate M2 policy
@@ -41,29 +45,57 @@ jobs:
         continue-on-error: true
         run: python test_pick.py
 
-      - name: Docker build policy image
+      - name: Diagnose how positronic reads an API key
         continue-on-error: true
         run: |
-          docker build -t phail-policy:m2 .
-          echo "--- image list ---"
-          docker images --digests phail-policy:m2
-          echo "--- image id ---"
-          docker inspect --format '{{.Id}}' phail-policy:m2
+          SITE=$(python -c "import site; print(site.getsitepackages()[0])")
+          echo "site-packages: $SITE"
+          echo "--- grep API_KEY / api_key / POSITRONIC_ in positronic .py files ---"
+          grep -rn -E "API_KEY|api_key|POSITRONIC_" "$SITE" --include='*.py' \
+            | grep -i positronic \
+            | head -100 \
+            || echo "no matches found"
 
-      - name: Show positronic eval help
-        continue-on-error: true
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Docker build and push policy image to GHCR
         run: |
-          positronic eval run --help || positronic eval --help || positronic --help || true
+          docker build -t ghcr.io/toniadreal/phail-policy:m2 .
+          docker push ghcr.io/toniadreal/phail-policy:m2
+          echo "--- pushed image digest ---"
+          docker inspect --format '{{index .RepoDigests 0}}' ghcr.io/toniadreal/phail-policy:m2
 
-      - name: Attempt eval on competition.sim_stage_2_v5 (strict_v1)
+      - name: Try to make the GHCR package public
         continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api --method PATCH user/packages/container/phail-policy \
+            -f visibility=public \
+            && echo "GHCR package phail-policy set to public" \
+            || echo "could not set package visibility via API (do it in the GitHub UI instead)"
+
+      - name: File eval on competition.sim_stage_2_v5
         env:
           PHAIL_API_KEY: ${{ secrets.PHAIL_API_KEY }}
           POSITRONIC_API_KEY: ${{ secrets.PHAIL_API_KEY }}
         run: |
           if [ -z "$PHAIL_API_KEY" ]; then
-            echo "PHAIL_API_KEY secret is not set; this eval attempt is expected to fail on auth in the first run."
+            echo "PHAIL_API_KEY secret is not set; the eval is expected to fail on auth."
           fi
-          positronic eval run phail-policy:m2 --dataset competition.sim_stage_2_v5 --strict strict_v1 || \
-          positronic eval run --image phail-policy:m2 --eval-set competition.sim_stage_2_v5 --strict strict_v1 || \
-          echo "eval attempt failed (see output above); exact CLI is documented by the help step"
+          positronic eval run --policy-image ghcr.io/toniadreal/phail-policy:m2 --eval competition.sim_stage_2_v5
+
+      - name: Show latest eval status
+        if: always()
+        continue-on-error: true
+        env:
+          PHAIL_API_KEY: ${{ secrets.PHAIL_API_KEY }}
+          POSITRONIC_API_KEY: ${{ secrets.PHAIL_API_KEY }}
+        run: |
+          positronic eval status || positronic eval list || \
+            echo "eval status/listing not supported by this CLI; skipping"
