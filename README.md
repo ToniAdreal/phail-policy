@@ -215,12 +215,12 @@ in a scratch copy on the project `.venv` (positronic-model-server 0.3.5;
 the client-stack construction, full-stack build, and observation-codec
 checks skip there because the `positronic` package is not installed) and
 in CI on positronic 0.4.13 / model-server 0.3.16 / wire 0.12.10 (workflow
-run TBD: `client-stack construction OK`, `full-stack build OK`
+run 48322228424: `client-stack construction OK`, `full-stack build OK`
 (`_server_frames` passes), `observation-codec encode OK`,
 `minimal-observation pick OK`).
 
-Re-filed 2026-12-09 TBD UTC as submission `TBD` (image
-`ghcr.io/toniadreal/phail-policy@sha256:TBD`, workflow run TBD):
+Re-filed 2026-12-09 14:19 UTC as submission `d16484aa09d5a8d` (image
+`ghcr.io/toniadreal/phail-policy@sha256:26fdc508d459942eb626400bb0326ad8d095e2a373e3ffef0afb0748e17f9569`, workflow run 48322228424):
 the platform accepted it as `pending`. Daily submissions 3 of 5 used on
 Dec 9 before this filing, so this is the 4th of the day. The score is
 still awaited: the platform mails the eval outcome, and
@@ -244,8 +244,8 @@ python -m venv .venv && .venv/bin/python -m pip install -r requirements.txt
   (EDQUOT blocks the 0.4.13 install; the local Docker daemon cannot
   start containers). M2 was filed as submission `11661db961226a0c` and
   errored; M3 as submission `6ce148e494fb1093` and errored; M4 as
-  submission `6dec5b237b6677d6` and errored; M5 re-filed 2026-12-09 TBD
-  UTC as submission `TBD` (pending), result awaited from the platform.
+  submission `6dec5b237b6677d6` and errored; M5 re-filed 2026-12-09 14:19
+  UTC as submission `d16484aa09d5a8d` (pending), result awaited from the platform.
 - API key lives only as the `PHAIL_API_KEY` repo secret; never put it
   in the repo. The `/enter` page does not display the key (only a
   Rotate button); the secret holds the working key.
