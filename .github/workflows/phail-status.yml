@@ -2,6 +2,11 @@ name: PhAIL eval status
 
 on:
   workflow_dispatch:
+    inputs:
+      submission_id:
+        description: "Submission id to check (leave empty for the eval list only)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -21,14 +26,15 @@ jobs:
       - name: Install Positronic
         run: python -m pip install positronic==0.4.13
 
-      - name: Eval status
-        continue-on-error: true
-        env:
-          POSITRONIC_PLATFORM_API_KEY: ${{ secrets.PHAIL_API_KEY }}
-        run: positronic eval status 11661db961226a0c
-
       - name: Eval list
         continue-on-error: true
         env:
           POSITRONIC_PLATFORM_API_KEY: ${{ secrets.PHAIL_API_KEY }}
         run: positronic eval list
+
+      - name: Eval status for one submission
+        if: ${{ inputs.submission_id != '' }}
+        continue-on-error: true
+        env:
+          POSITRONIC_PLATFORM_API_KEY: ${{ secrets.PHAIL_API_KEY }}
+        run: positronic eval status ${{ inputs.submission_id }}

@@ -1,4 +1,4 @@
-"""TwinTeleop PhAIL scripted pick policy server -- M3 (Cartesian blind pick).
+"""TwinTeleop PhAIL scripted pick policy server -- M4 (Cartesian blind pick).
 
 Speaks the Positronic policy API (protocol v3) on port 8000 with no arguments,
 per the Physical AI Competition rules (competition.phail.ai/rules):
@@ -10,17 +10,26 @@ per the Physical AI Competition rules (competition.phail.ai/rules):
   the task in words; it answers with arm commands + gripper target within 15 s.
 
 Wire contract pinned from the official Positronic sources (read as text,
-2026-12-09, no package installed for this round):
-``docs/connect-your-model.md`` (wire format, observation/action tables),
-``positronic/policy/codecs/README.md`` (codec catalog) and
-``positronic/policy/codecs/{action,base,geometry}.py`` (wire names, versions,
-args), plus ``positronic_model_server`` 0.3.5 ``server.py`` (handshake meta).
+2026-12-09, from the Positronic-Robotics/positronic repo, main):
+``docs/connect-your-model.md`` (wire format, observation/action tables, the
+v3 example with ``select_observation_fields`` beside the action codec),
+``positronic/policy/codecs/README.md`` (codec catalog),
+``positronic/policy/codecs/{action,base,geometry,observation}.py``,
+``positronic/policy/{remote,sequential,spec}.py`` and
+``model_server/positronic_model_server/spec.py`` (stack composition), plus
+``positronic_model_server`` 0.3.5 ``server.py`` (handshake meta).
 * ``Model`` / ``Session`` / ``ModelServer`` + ``WebsocketWire`` /
   ``ServedHostPort`` from ``positronic_model_server`` 0.3.5 (installed).
 * Declared stack (all names/versions resolve in the 0.4.13 client registry):
   - ``change_ee_frame`` v2 (site ``gripper``, identity transform): states
     ``ee_frames`` for ``robot_state.ee_pose`` / ``robot_command.pose`` /
     ``robot_command``.
+  - ``select_observation_fields`` v1 in parallel with the action codec:
+    the client sends the server exactly the fields the policy reads
+    (``robot_state.ee_pose``, ``robot_state.ee_wrench``,
+    ``robot_state.status``, ``grip``), identity mapping, nothing else.
+    Without an observation codec the client sends no observation fields
+    at all (platform mail 2026-12-09 09:05 UTC).
   - ``absolute_position_action`` v1 (``tgt_ee_pose_key`` =
     ``robot_command.pose``, ``tgt_grip_key`` = ``target_grip``,
     ``rotation_rep`` = quat, declared explicitly): decodes the server's
@@ -28,17 +37,58 @@ args), plus ``positronic_model_server`` 0.3.5 ``server.py`` (handshake meta).
     into a ``CartesianPosition`` command + ``target_grip``. (Codec base
     ``WIRE_VERSION`` is 1.)
   - ``chunked_schedule`` v2 (fps=20): paces inference calls.
-* Model metadata states ``ee_frames`` explicitly (see M3 note below): the
-  platform client reads the frame from the handshake metadata, and the
-  lightweight model server never copies the declared stack's frame meta
-  into it, so a server that only declares ``change_ee_frame`` still gets
-  no ``robot_state.ee_pose``.
-* Observation keys: ``robot_state.ee_pose`` (7,) x, y, z, qw, qx, qy, qz
-  (quaternion wxyz, grip point, rig frame); ``robot_state.q`` (7,);
-  ``robot_state.dq``; ``robot_state.ee_wrench`` (6,) fx, fy, fz, tx, ty, tz;
-  ``grip`` scalar in [0, 1]; ``image.wrist`` / ``image.exterior`` /
-  ``image.exterior_2``; ``task`` (words).
+* Model metadata states ``ee_frames`` derived from the same frame
+  declaration as the ``change_ee_frame`` component (see M4 note below):
+  the platform client compares the metadata frames against the stack's
+  frames per key (``RemotePolicy._server_frames``) and refuses any
+  difference, so the two must be identical.
+* Observation keys the server receives: ``robot_state.ee_pose`` (7,) x, y, z,
+  qw, qx, qy, qz (quaternion wxyz, grip point, rig frame);
+  ``robot_state.ee_wrench`` (6,) fx, fy, fz, tx, ty, tz; ``grip`` scalar in
+  [0, 1]; ``robot_state.status`` scalar. No images, no task, no joints: the
+  policy is blind and reads none of them.
 * Result: ``{'action': np.float32[8]}``. Grip is a closure scalar in [0, 1].
+
+M4 (2026-12-09): submission 6ce148e494fb1093 (M3, filed 2026-12-09 10:58 UTC)
+errored, no score, on two declaration faults -- one new, one the root cause
+the M3 fix had not reached:
+  1. molmo + robolab: the client could not use the metadata the server
+     states -- ``ValueError("The server states two different ee_frames
+     for ['robot_command.pose', 'robot_state.ee_pose']: one in its metadata
+     and one in its client stack")``. Root cause, read from
+     ``positronic/policy/remote.py`` (``_server_frames``): the client
+     compares the metadata ``ee_frames`` against the stack's per key, over
+     the keys the metadata names. The stack's frames come from
+     ``ChangeEEFrame.meta`` = ``ee_frames_entry(...)``, which dumps each
+     ``EEFrame`` as ``{"site": "gripper", "offset": [0, 0, 0, 1, 0, 0, 0]}``
+     (``positronic/drivers/roboarm/models.py``: ``EEFrame`` has ``site``
+     plus ``offset``, serialised as the [tx, ty, tz, qw, qx, qy, qz]
+     vector). M3's metadata wrote only ``{"site": "gripper"}`` per key --
+     no ``offset`` -- so both named keys differed. Fix: the metadata is
+     now derived from the same frame declaration as the component (site,
+     transform, keys), so each entry is ``{"site": "gripper", "offset":
+     [0, 0, 0, 1, 0, 0, 0]}`` for all three stack keys, including
+     ``robot_command``, which M3 omitted. The test asserts the metadata
+     equals ``ChangeEEFrame.from_spec_args(...).meta["ee_frames"]``
+     exactly, and runs the platform's own ``_server_frames`` check.
+  2. robolab (both runs): the client sent the server no observation fields
+     at all. An action codec sends no observation fields; only an
+     observation codec selects them (platform mail 2026-12-09 09:05 UTC:
+     "Put the action codec in parallel with an observation codec, as the
+     v3 example in docs/connect-your-model.md shows
+     (select_observation_fields beside the action codec). The client then
+     sends each field that the observation codec selects."). M3 declared
+     no observation codec. Fix: ``select_observation_fields`` in parallel
+     with the action codec, identity-mapping exactly the four fields the
+     policy reads. ``SelectObservationFields.encode`` returns only the
+     mapped fields (``positronic/policy/codecs/observation.py``), and the
+     action codec's ``encode`` is the base default ``{}``, so the
+     parallel's merged observation is exactly those four fields.
+  The pick phases (APPROACH/DESCEND/CLOSE/LIFT/HOLD) are unchanged. The
+  ``tgt_ee_pose_key`` / ``tgt_grip_key`` explicit declaration from M3 is
+  kept: the platform's older MolmoSpaces client requires both arguments
+  (``AbsolutePositionAction.__init__() missing 2 required positional
+  arguments`` was the M2 molmo fault).
 
 M3 (2026-12-09): submission 11661db961226a0c errored after 1 min, no score,
 on two wire faults, both in the declaration, not the pick logic:
@@ -60,6 +110,8 @@ on two wire faults, both in the declaration, not the pick logic:
      ``docs/connect-your-model.md`` "State the end-effector frame").
      M2's metadata had no ``ee_frames`` entry at all. Fixed by stating
      ``ee_frames`` in the Model metadata (site ``gripper``, no offset).
+     M4 supersedes this fix: the entry needs the ``offset`` too (fault 1
+     above).
   The pick phases (APPROACH/DESCEND/CLOSE/LIFT/HOLD) are unchanged.
 
 M2 policy: BLIND CARTESIAN PICK. It is honest about what it does not know:
@@ -93,7 +145,7 @@ import logging
 import numpy as np
 from positronic_model_server.server import Model, ModelServer, Session
 from positronic_model_server.server_wire import ServedHostPort
-from positronic_model_server.spec import component, sequence
+from positronic_model_server.spec import component, parallel, sequence
 from positronic_model_server.websocket_wire import WebsocketWire
 
 NUM_JOINTS = 7
@@ -119,23 +171,65 @@ BOX_XY = 0.10            # m around the start pose, horizontal
 BOX_Z_BELOW = 0.30       # m below the start pose
 BOX_Z_ABOVE = 0.20       # m above the start pose
 
+# The end-effector frame, declared once and used for both the
+# change_ee_frame component and the handshake metadata below. The platform
+# client compares the two per key (RemotePolicy._server_frames) and refuses
+# any difference, so they must come from one declaration, not two
+# hand-written dicts.
+EE_FRAME_SITE = "gripper"
+EE_FRAME_TRANSFORM = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]  # identity, [tx, ty, tz, qw, qx, qy, qz]
+EE_FRAME_KEYS = ["robot_state.ee_pose", "robot_command.pose", "robot_command"]
+
+
+def _ee_frames():
+    """The ``ee_frames`` metadata entry, derived from the frame declaration
+    above: one entry per stack key, each ``{"site", "offset"}`` exactly as
+    ``ChangeEEFrame.meta`` (``ee_frames_entry``) dumps an ``EEFrame`` --
+    the offset is the identity transform vector, not omitted. The test
+    asserts this equals the codec-built meta exactly."""
+    return {
+        key: {"site": EE_FRAME_SITE, "offset": list(EE_FRAME_TRANSFORM)}
+        for key in EE_FRAME_KEYS
+    }
+
+
+# Fields the pick policy reads. The observation codec selects exactly these
+# (identity mapping, so the server code keeps reading the same keys) and the
+# client sends nothing else: no images, no task, no joints. Selecting a
+# field the rig does not send would raise KeyError in the client's encode,
+# so this mapping names only fields the wire contract guarantees for a
+# Franka rig (docs/connect-your-model.md observation table).
+OBSERVATION_FIELDS = {
+    "robot_state.ee_pose": "robot_state.ee_pose",
+    "robot_state.ee_wrench": "robot_state.ee_wrench",
+    "robot_state.status": "robot_state.status",
+    "grip": "grip",
+}
+
 CLIENT_STACK = sequence(
     component(
         "change_ee_frame",
         version=2,
-        site="gripper",
-        transform=[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
-        keys=["robot_state.ee_pose", "robot_command.pose", "robot_command"],
+        site=EE_FRAME_SITE,
+        transform=list(EE_FRAME_TRANSFORM),
+        keys=list(EE_FRAME_KEYS),
     ),
-    component(
-        "absolute_position_action",
-        version=1,
-        # Declared explicitly: the platform client builds this codec from
-        # the declared args and its version requires both keys (no
-        # defaults). Canonical values from positronic.keys.
-        tgt_ee_pose_key="robot_command.pose",
-        tgt_grip_key="target_grip",
-        rotation_rep="quat",
+    parallel(
+        component(
+            "select_observation_fields",
+            version=1,
+            mapping=dict(OBSERVATION_FIELDS),
+        ),
+        component(
+            "absolute_position_action",
+            version=1,
+            # Declared explicitly: the platform client builds this codec from
+            # the declared args and its older version requires both keys (no
+            # defaults). Canonical values from positronic.keys.
+            tgt_ee_pose_key="robot_command.pose",
+            tgt_grip_key="target_grip",
+            rotation_rep="quat",
+        ),
     ),
     component("chunked_schedule", version=2, fps=20),
 )
@@ -284,18 +378,16 @@ class PickModel(Model):
             parameters={},
             metadata={
                 "policy": "twinteleop-scripted-pick",
-                "policy_version": "m3",
+                "policy_version": "m4",
                 # The platform client reads ee_frames from the handshake
-                # metadata: the lightweight model server puts model.metadata
-                # verbatim into the handshake meta and never copies the
-                # declared stack's frame meta into it. Without this entry
-                # the rig sends no robot_state.ee_pose (M2 fault 2).
-                # Site must be "gripper"; no offset means the grip point
-                # as the rig reports it.
-                "ee_frames": {
-                    "robot_state.ee_pose": {"site": "gripper"},
-                    "robot_command.pose": {"site": "gripper"},
-                },
+                # metadata and compares them per key against the client
+                # stack's frames (RemotePolicy._server_frames). The two
+                # must be identical, so this entry is derived from the
+                # same frame declaration as the change_ee_frame component
+                # above -- same keys, same site, same offset -- instead of
+                # a hand-written dict (M3's site-only entries differed
+                # from the stack's site+offset entries and errored).
+                "ee_frames": _ee_frames(),
             },
         )
 

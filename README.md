@@ -2,7 +2,7 @@
 
 Scripted policy server for the Nebius x Positronic Physical AI Competition
 (PhAIL), team TwinTeleop. Deadline: **2026-12-13 23:59 UTC / 2026-12-14 07:59
-Beijing**. Submissions: 3/day. Stage-2 board set is `competition.sim_stage_2_v5`.
+Beijing**. Submissions: 5/day. Stage-2 board set is `competition.sim_stage_2_v5`.
 
 ## M1 — hold-policy scaffold (done 2026-12-07, verified 2026-12-08 r46, superseded by M2)
 
@@ -104,39 +104,103 @@ score is still awaited: the platform mails the eval outcome, and
 `positronic eval list` will show it once the run finishes. Daily
 submissions 2 of 4 used on Dec 9.
 
+## M4 — observation codec + derived ee_frames (done 2026-12-09)
+
+Submission `6ce148e494fb1093` (M3, filed 2026-12-09 10:58 UTC, image
+`ghcr.io/toniadreal/phail-policy@sha256:c798febb…`) ERRORED, no score.
+`positronic eval list` confirms both M2 and M3 errored. Two declaration
+faults, both read from the platform's own mails and the Positronic
+sources (repo `Positronic-Robotics/positronic`, main, read 2026-12-09):
+
+1. molmo + robolab: the client could not use the metadata the server
+   states: `ValueError("The server states two different ee_frames for
+   ['robot_command.pose', 'robot_state.ee_pose']: one in its metadata and
+   one in its client stack")` (failure mail 1a25a7b4d002929e, 2026-12-09
+   11:05 UTC). Root cause, read from `positronic/policy/remote.py`
+   (`_server_frames`): the client compares the metadata `ee_frames`
+   against the stack's per key, over the keys the metadata names. The
+   stack's frames come from `ChangeEEFrame.meta` = `ee_frames_entry(...)`,
+   which dumps each `EEFrame` as `{"site": "gripper", "offset": [0, 0, 0,
+   1, 0, 0, 0]}` (`positronic/drivers/roboarm/models.py`: `EEFrame` has
+   `site` plus `offset`, serialised as the [tx, ty, tz, qw, qx, qy, qz]
+   vector). M3's metadata wrote only `{"site": "gripper"}` per key -- no
+   `offset` -- so both named keys differed. Fix: the metadata is now
+   derived from the same frame declaration as the `change_ee_frame`
+   component (site, transform, keys), so each entry carries site +
+   identity offset for all three stack keys, including `robot_command`,
+   which M3 omitted.
+2. robolab (both runs): the client sent the server no observation fields
+   at all. An action codec sends no observation fields; only an
+   observation codec selects them (explanatory mail 1a25a0cfe4fe02b8,
+   2026-12-09 09:05 UTC, diagnosing run 1: "Put the action codec in
+   parallel with an observation codec, as the v3 example in
+   docs/connect-your-model.md shows (select_observation_fields beside
+   the action codec). The client then sends each field that the
+   observation codec selects."). M3 declared no observation codec. Fix:
+   `select_observation_fields` in parallel with the action codec,
+   identity-mapping exactly the four fields the policy reads
+   (`robot_state.ee_pose`, `robot_state.ee_wrench`,
+   `robot_state.status`, `grip`). No images, no task, no joints: the
+   policy is blind, and the 15 s/call limit starts before the
+   observation is sent, so a small observation is also faster.
+   `SelectObservationFields.encode` returns only the mapped fields
+   (`positronic/policy/codecs/observation.py`), and the action codec's
+   `encode` is the base default `{}`, so the parallel's merged
+   observation is exactly those four fields (`positronic/policy/codecs/
+   base.py`: `_ParallelCodec` merges both encodes; `positronic/policy/
+   spec.py`: `parallel` maps to `&`).
+
+The pick phases are unchanged. The `tgt_ee_pose_key` / `tgt_grip_key`
+explicit declaration from M3 is kept: the platform's older MolmoSpaces
+client requires both arguments. `test_pick.py` now also asserts the
+metadata equals the codec-built meta exactly, builds the whole declared
+stack via `from_spec` and runs the platform's own `_server_frames`
+check on it (CI), verifies the observation codec's encode, and drives a
+full pick on a minimal observation carrying only the four selected fields.
+
+**Verified 2026-12-09:** `test_pick.py` → `M4 PICK TEST PASSED`, exit 0,
+in a scratch copy on the project `.venv` (positronic-model-server 0.3.5;
+the client-stack construction, full-stack build, and observation-codec
+checks skip there because the `positronic` package is not installed).
+CI verification on positronic 0.4.13 / model-server 0.3.16 / wire 0.12.10
+and the re-filing follow in the eval workflow run below.
+
+Re-filed 2026-12-09 as submission (pending -- see the eval workflow run):
+daily submissions 2 of 5 used on Dec 9 before this filing, so this is the
+3rd of the day.
+
 ## Verify
 
 ```bash
 python -m venv .venv && .venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python test_pick.py   # expect: M3 PICK TEST PASSED
+.venv/bin/python test_pick.py   # expect: M4 PICK TEST PASSED
 ```
 
-## Open items (after M3)
+## Open items (after M4)
 
 - Practice eval + submission run through the GitHub Actions route:
   `.github/workflows/phail-eval.yml` (workflow_dispatch) installs
   positronic 0.4.13, runs `test_pick.py`, builds + pushes
-  `ghcr.io/toniadreal/phail-policy:m2`, then files the eval with
+  `ghcr.io/toniadreal/phail-policy:m4`, then files the eval with
   `positronic eval run --eval competition.sim_stage_2_v5` using the
   `PHAIL_API_KEY` repo secret. This VM cannot run the eval itself
   (EDQUOT blocks the 0.4.13 install; the local Docker daemon cannot
-  start containers). The M2 image was filed as submission
-  `11661db961226a0c` and errored (see M3); M3 re-filed as submission
-  `6ce148e494fb1093`, pending at filing, result awaited from the
-  platform.
+  start containers). M2 was filed as submission `11661db961226a0c` and
+  errored; M3 as submission `6ce148e494fb1093` and errored; M4 re-filed
+  2026-12-09, result awaited from the platform.
 - API key lives only as the `PHAIL_API_KEY` repo secret; never put it
   in the repo. The `/enter` page does not display the key (only a
   Rotate button); the secret holds the working key.
 - Credits: 30 Positronic credits/week go only to *active* teams (own-policy
-  submission in the last 7 days beating a baseline). TwinTeleop has one
-  errored submission and no score yet, so no credits until a scoring
+  submission in the last 7 days beating a baseline). TwinTeleop has two
+  errored submissions and no score yet, so no credits until a scoring
   submission lands.
 ```
 
 ## Competition rules absorbed (Dec 4 mail + rules page, 2026-12-07; Dec 8 mail + updates page, 2026-12-09)
 
-- Daily submission limit is **4** (from Dec 8 12:12 UTC, resets 00:00 UTC;
-  was 3 from Dec 4, 2 from Nov 28).
+- Daily submission limit is **5** (from Dec 9 11:05 UTC mail, resets 00:00 UTC;
+  was 4 from Dec 8, 3 from Dec 4, 2 from Nov 28).
 - Final entries close **Dec 13 23:59 UTC / Dec 14 07:59 Beijing**. Final entry
   = last stage-2 submission before the close that gets a score; a failed
   submission does not replace it. Board shows each team's final entry since

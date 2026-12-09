@@ -1,4 +1,4 @@
-"""Local wire test for the PhAIL scripted pick policy server (M3).
+"""Local wire test for the PhAIL scripted pick policy server (M4).
 
 No simulator, no GPU, no network: starts the server in-process on an
 ephemeral port and drives it with the raw WebSocket client wire from
@@ -12,8 +12,8 @@ not the robot or the simulator; a real score still needs the practice eval.
 
 Checks:
 1. handshake reaches READY on protocol v3 and the handshake meta carries the
-   declared client stack (change_ee_frame v2, absolute_position_action v1,
-   chunked_schedule v2);
+   declared client stack (change_ee_frame v2, select_observation_fields v1 in
+   parallel with absolute_position_action v1, chunked_schedule v2);
 2. APPROACH holds the start pose with the gripper open for 20 calls;
 3. DESCEND lowers z by exactly 0.01 m/call, keeps x/y/quaternion, grip open,
    and stops on a wrench-force contact spike (next call the grip closes);
@@ -27,13 +27,28 @@ Checks:
 8. two parallel sessions keep independent state (different start poses);
 9. an observation with no ee_pose fails loudly (error message, no wild
    Cartesian target) and a clean end_session handshake and server shutdown;
-10. (M3) the declared action args are explicit (tgt_ee_pose_key,
-    tgt_grip_key, rotation_rep) and the handshake metadata states ee_frames
-    (site gripper for both pose keys) -- the two M2 submission faults;
-11. (M3) the declared stack builds as the platform client builds it: each
+10. (M4) the declared action args are explicit (tgt_ee_pose_key,
+    tgt_grip_key, rotation_rep), the handshake metadata states ee_frames
+    derived from the same frame declaration as the stack (all three stack
+    keys, site gripper, identity offset -- the M3 site-only entries differed
+    from the stack's site+offset entries and errored), and the stack carries
+    select_observation_fields in parallel with the action codec with exactly
+    the mapping the policy reads;
+11. (M4) the declared stack builds as the platform client builds it: each
     codec from its spec args (``Codec.from_spec_args``). Skipped when the
     ``positronic`` package is not installed (local venv); the CI workflow
     installs positronic 0.4.13, so it runs there.
+12. (M4) the whole declared stack builds via ``positronic.policy.spec.
+    from_spec`` -- the function the platform client itself calls -- and the
+    platform's own metadata check (``RemotePolicy._server_frames``) passes
+    on the handshake metadata against the built stack's frames. Skipped
+    without the ``positronic`` package.
+13. (M4) a full pick runs on a MINIMAL observation carrying only the four
+    fields the observation codec selects (ee_pose, ee_wrench, status, grip):
+    the policy must not depend on any field the client will not send.
+14. (M4) ``SelectObservationFields`` built from the declared mapping encodes
+    a full raw rig observation to exactly the four selected fields, identity
+    keys. Skipped without the ``positronic`` package.
 
 Run: ``python test_pick.py`` (exit 0 = pass). Needs the venv in this dir:
 ``python -m venv .venv && .venv/bin/python -m pip install -r requirements.txt``.
@@ -51,9 +66,15 @@ from positronic_wire.websocket import WebsocketClientWire
 
 sys.path.insert(0, __file__.rsplit("/", 1)[0])
 
-from server import PickModel  # noqa: E402
+from server import OBSERVATION_FIELDS, PickModel  # noqa: E402
 
 HOME = np.array([0.40, 0.00, 0.35, 1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+EXPECTED_EE_FRAMES = {
+    "robot_state.ee_pose": {"site": "gripper", "offset": [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]},
+    "robot_command.pose": {"site": "gripper", "offset": [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]},
+    "robot_command": {"site": "gripper", "offset": [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]},
+}
 
 
 def _synthetic_observation(pose, grip=0.0, wrench=None, status=0):
@@ -70,6 +91,19 @@ def _synthetic_observation(pose, grip=0.0, wrench=None, status=0):
         "image.wrist": np.zeros((2, 2, 3), dtype=np.uint8),
         "image.exterior": np.zeros((2, 2, 3), dtype=np.uint8),
         "image.exterior_2": np.zeros((2, 2, 3), dtype=np.uint8),
+    }
+
+
+def _minimal_observation(pose, grip=0.0, wrench=None, status=0):
+    """Exactly what the client sends after the observation codec selects:
+    only the four fields in OBSERVATION_FIELDS, identity keys."""
+    return {
+        "robot_state.ee_pose": np.asarray(pose, dtype=np.float32),
+        "robot_state.ee_wrench": np.asarray(
+            wrench if wrench is not None else [0.0] * 6, dtype=np.float32
+        ),
+        "robot_state.status": np.int64(status),
+        "grip": np.float32(grip),
     }
 
 
@@ -143,30 +177,37 @@ def main():
     # 1. Handshake + declared stack.
     first = Peer(connect())
     stack = first.meta[keys.LOCAL_STACK]
-    components = [node["name"] for node in stack["seq"]]
-    assert components == ["change_ee_frame", "absolute_position_action", "chunked_schedule"], components
-    versions = {node["name"]: node["version"] for node in stack["seq"]}
-    assert versions == {"change_ee_frame": 2, "absolute_position_action": 1, "chunked_schedule": 2}, versions
+    parts = stack["seq"]
+    assert parts[0]["name"] == "change_ee_frame" and parts[0]["version"] == 2, parts[0]
+    assert set(parts[1].keys()) == {"par"}, parts[1]
+    par = parts[1]["par"]
+    par_by_name = {node["name"]: node for node in par}
+    assert set(par_by_name) == {"select_observation_fields", "absolute_position_action"}, par_by_name
+    assert par_by_name["select_observation_fields"]["version"] == 1, par_by_name
+    assert par_by_name["absolute_position_action"]["version"] == 1, par_by_name
+    assert parts[2]["name"] == "chunked_schedule" and parts[2]["version"] == 2, parts[2]
     assert first.max_in_flight == 1
-    print("handshake OK: protocol v3, stack", components, versions)
+    print("handshake OK: protocol v3, stack change_ee_frame v2 + par(select_observation_fields v1, "
+          "absolute_position_action v1) + chunked_schedule v2")
 
-    # 10. (M3) The declared action args are explicit: the platform client
-    # requires tgt_ee_pose_key/tgt_grip_key and M2 declared none.
-    by_name = {node["name"]: node for node in stack["seq"]}
-    action_args = by_name["absolute_position_action"]["args"]
+    # 10. (M4) The declared action args are explicit, the handshake metadata
+    # states ee_frames derived from the stack's own frame declaration, and
+    # the observation codec selects exactly the policy's fields.
+    action_args = par_by_name["absolute_position_action"]["args"]
     assert action_args["tgt_ee_pose_key"] == "robot_command.pose", action_args
     assert action_args["tgt_grip_key"] == "target_grip", action_args
     assert action_args["rotation_rep"] == "quat", action_args
-    # The handshake metadata must state ee_frames: the platform reads the
-    # frame from metadata, and M2 stated none, so the rig sent no ee_pose.
     ee_frames = first.meta.get("ee_frames")
-    assert ee_frames == {
-        "robot_state.ee_pose": {"site": "gripper"},
-        "robot_command.pose": {"site": "gripper"},
-    }, ee_frames
-    print("declaration OK: action args explicit, ee_frames in metadata")
+    assert ee_frames == EXPECTED_EE_FRAMES, ee_frames
+    select_args = par_by_name["select_observation_fields"]["args"]
+    assert select_args["mapping"] == OBSERVATION_FIELDS, select_args
+    assert set(OBSERVATION_FIELDS) == {
+        "robot_state.ee_pose", "robot_state.ee_wrench", "robot_state.status", "grip",
+    }, OBSERVATION_FIELDS
+    print("declaration OK: action args explicit, ee_frames derived with offsets, "
+          "observation codec selects exactly the policy's four fields")
 
-    # 11. (M3) The declared stack builds as the platform client builds it:
+    # 11. (M4) The declared stack builds as the platform client builds it:
     # each codec from its spec args. Skipped when the positronic package
     # is not installed (local venv); CI installs positronic 0.4.13.
     try:
@@ -174,13 +215,47 @@ def main():
     except ImportError:
         print("client-stack construction check SKIPPED: positronic package not installed")
     else:
-        apa = AbsolutePositionAction.from_spec_args(**by_name["absolute_position_action"]["args"])
+        apa = AbsolutePositionAction.from_spec_args(**par_by_name["absolute_position_action"]["args"])
         assert apa.tgt_ee_pose_key == "robot_command.pose", apa.tgt_ee_pose_key
         assert apa.tgt_grip_key == "target_grip", apa.tgt_grip_key
-        cef = ChangeEEFrame.from_spec_args(**by_name["change_ee_frame"]["args"])
-        assert "robot_state.ee_pose" in cef.meta["ee_frames"], cef.meta
-        assert cef.meta["ee_frames"]["robot_state.ee_pose"]["site"] == "gripper", cef.meta
-        print("client-stack construction OK: AbsolutePositionAction + ChangeEEFrame build from the declaration")
+        cef = ChangeEEFrame.from_spec_args(**parts[0]["args"])
+        assert cef.meta["ee_frames"] == EXPECTED_EE_FRAMES, cef.meta
+        assert cef.meta["ee_frames"] == ee_frames, (cef.meta, ee_frames)
+        print("client-stack construction OK: AbsolutePositionAction + ChangeEEFrame build from the declaration, "
+              "codec meta ee_frames identical to handshake metadata")
+
+    # 12. (M4) The whole declared stack builds via from_spec -- the function
+    # the platform client itself calls -- and the platform's own metadata
+    # check passes on the handshake metadata against the built stack.
+    try:
+        from positronic.policy.remote import _server_frames
+        from positronic.policy.spec import from_spec
+    except ImportError:
+        print("full-stack build + metadata check SKIPPED: positronic package not installed")
+    else:
+        built = from_spec(first.meta[keys.LOCAL_STACK])
+        stack_meta = dict(built.meta())
+        from positronic.drivers.roboarm import keys as roboarm_keys
+        stack_frames = stack_meta.pop(roboarm_keys.EE_FRAMES, {})
+        assert stack_frames == EXPECTED_EE_FRAMES, stack_frames
+        merged = _server_frames(first.meta.get("ee_frames", {}), stack_frames)
+        assert merged == EXPECTED_EE_FRAMES, merged
+        print("full-stack build OK: from_spec builds the declared stack, "
+              "_server_frames passes, merged frames identical")
+
+    # 14. (M4) The declared observation codec encodes a full raw rig
+    # observation to exactly the four selected fields, identity keys.
+    try:
+        from positronic.policy.codecs import SelectObservationFields
+    except ImportError:
+        print("observation-codec encode check SKIPPED: positronic package not installed")
+    else:
+        codec = SelectObservationFields.from_spec_args(**select_args)
+        encoded = codec.encode(_synthetic_observation(HOME))
+        assert set(encoded) == set(OBSERVATION_FIELDS), encoded
+        for name in OBSERVATION_FIELDS:
+            np.testing.assert_array_equal(encoded[name], _synthetic_observation(HOME)[name])
+        print("observation-codec encode OK: full raw observation -> exactly the four selected fields")
 
     # Drive the episode with perfect tracking: measured pose = last target.
     measured = HOME.copy()
@@ -291,14 +366,56 @@ def main():
     assert protocol.ERROR in answer, answer
     print("missing-pose OK: server errors instead of commanding blind")
 
+    # 13. (M4) A full pick on a MINIMAL observation: only the four fields
+    # the observation codec selects. This is what the client actually sends.
+    fourth = Peer(connect())
+    assert fourth.session_id not in (first.session_id, second.session_id, third.session_id)
+    home4 = np.array([0.45, -0.05, 0.40, 1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    measured4 = home4.copy()
+    grip4 = 0.0
+
+    def call4(wrench=None, status=0):
+        nonlocal measured4, grip4
+        answer = fourth.infer(_minimal_observation(measured4, grip=grip4, wrench=wrench, status=status))
+        action = _action(answer)
+        measured4 = action[:7].copy()
+        grip4 = float(action[7])
+        return action
+
+    for i in range(20):  # approach
+        action = call4()
+        np.testing.assert_allclose(action[:7], home4, atol=1e-6)
+        np.testing.assert_allclose(action[7], 0.0, atol=1e-6)
+    prev_z = home4[2]
+    for i in range(10):  # descend
+        action = call4()
+        np.testing.assert_allclose(action[2], prev_z - 0.01, atol=1e-6)
+        prev_z = float(action[2])
+    action = call4(wrench=[0.0, 0.0, -12.0, 0.0, 0.0, 0.0])  # contact -> CLOSE
+    action = call4()
+    np.testing.assert_allclose(action[7], 0.90, atol=1e-6)
+    for i in range(9):  # close
+        action = call4()
+        np.testing.assert_allclose(action[7], 0.90, atol=1e-6)
+    for i in range(15):  # lift to start_z + 0.05 = 0.45
+        action = call4()
+        np.testing.assert_allclose(action[2], prev_z + 0.01, atol=1e-6)
+        prev_z = float(action[2])
+    assert abs(prev_z - 0.45) < 1e-6, prev_z
+    action = call4()
+    np.testing.assert_allclose(action[2], 0.45, atol=1e-6)
+    np.testing.assert_allclose(action[7], 0.90, atol=1e-6)
+    print("minimal-observation pick OK: full pick on ee_pose + ee_wrench + status + grip only")
+
     first.close()
     second.close()
     third.close()
+    fourth.close()
     server.shutdown()
     thread.join(10)
     assert not thread.is_alive(), "server thread did not stop"
     assert not errors, errors
-    print("M3 PICK TEST PASSED")
+    print("M4 PICK TEST PASSED")
 
 
 if __name__ == "__main__":
