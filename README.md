@@ -161,13 +161,18 @@ full pick on a minimal observation carrying only the four selected fields.
 **Verified 2026-12-09:** `test_pick.py` → `M4 PICK TEST PASSED`, exit 0,
 in a scratch copy on the project `.venv` (positronic-model-server 0.3.5;
 the client-stack construction, full-stack build, and observation-codec
-checks skip there because the `positronic` package is not installed).
-CI verification on positronic 0.4.13 / model-server 0.3.16 / wire 0.12.10
-and the re-filing follow in the eval workflow run below.
+checks skip there because the `positronic` package is not installed) and
+in CI on positronic 0.4.13 / model-server 0.3.16 / wire 0.12.10 (workflow
+run 48301030310: `client-stack construction OK`, `full-stack build OK`
+(`_server_frames` passes), `observation-codec encode OK`,
+`minimal-observation pick OK`).
 
-Re-filed 2026-12-09 as submission (pending -- see the eval workflow run):
-daily submissions 2 of 5 used on Dec 9 before this filing, so this is the
-3rd of the day.
+Re-filed 2026-12-09 12:24 UTC as submission `6dec5b237b6677d6` (image
+`ghcr.io/toniadreal/phail-policy@sha256:43c6de933ea22ad20e9fe5e2a535075ee312a3af5f0ed0c66674d6158ed1fa08`,
+workflow run 48301030310): the platform accepted it as `pending`. Daily
+submissions 2 of 5 used on Dec 9 before this filing, so this is the 3rd
+of the day. The score is still awaited: the platform mails the eval
+outcome, and `positronic eval list` shows it once the run finishes.
 
 ## Verify
 
@@ -186,8 +191,8 @@ python -m venv .venv && .venv/bin/python -m pip install -r requirements.txt
   `PHAIL_API_KEY` repo secret. This VM cannot run the eval itself
   (EDQUOT blocks the 0.4.13 install; the local Docker daemon cannot
   start containers). M2 was filed as submission `11661db961226a0c` and
-  errored; M3 as submission `6ce148e494fb1093` and errored; M4 re-filed
-  2026-12-09, result awaited from the platform.
+  errored; M3 as submission `6ce148e494fb1093` and errored; M4 re-filed 2026-12-09 12:24 UTC as submission `6dec5b237b6677d6`
+  (pending), result awaited from the platform.
 - API key lives only as the `PHAIL_API_KEY` repo secret; never put it
   in the repo. The `/enter` page does not display the key (only a
   Rotate button); the secret holds the working key.
