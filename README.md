@@ -284,11 +284,64 @@ Re-file (if the CI run below passes): the last submission of Dec 9
 day). The score is awaited: the platform mails the eval outcome, and
 `positronic eval list` shows it once the run finishes.
 
+## M7 — grasp-verified offset search (done 2026-12-10, r48)
+
+Submission `54f5fc391b74e563` (M6, filed 2026-12-09 17:02 UTC, image
+`ghcr.io/toniadreal/phail-policy@sha256:d123a8d4…`) FINISHED with score
+**0.016** (MolmoSpaces 0.010, RoboLab 0.023; ran 2 h 41 min; score mail
+1a25c6364233cce3, 2026-12-09 19:59 UTC) — the first TwinTeleop submission
+to complete instead of erroring, and the current final entry ahead of
+the Dec 13 23:59 UTC close. The blind pick scores only when the task
+object sits under the start pose, so M7 adds grasp verification + an
+offset search on the SAME three observation fields (no new fields, no
+perception):
+
+- After CLOSE, a VERIFY phase reads the measured `grip`. The lab gripper
+  fully closes at ~0.90 when empty (Dec 2 organiser mail); an object in
+  the jaws blocks full closure, so a reading below 0.85 means the grasp
+  held and the policy LIFTS. A reading at/above 0.85 means the gripper
+  closed empty, so the policy opens it, rises to the start height, shifts
+  to the next search offset and tries again.
+- Search offsets, in order: centre, +0.06 x, −0.06 x, +0.06 y, −0.06 y,
+  centre again. The tour ends back at the centre, so with an echo-style
+  grip reading (a client that reports the commanded grip instead of
+  measuring it) the end state is exactly M6's: centre pick, lift, hold.
+- A call budget (300 calls) abandons the tour for the final centre
+  attempt, so a tight episode budget cannot strand the arm mid-search.
+- A missing or non-finite grip reads 0.0, which is below the threshold
+  and proceeds to LIFT — the M6 end state.
+
+One assumption is new and is stated, not hidden: `grip` must be the
+MEASURED gripper position (the docs observation table lists it as a
+robot-state scalar, 0 = open, 1 = closed). If a client instead echoed
+the commanded target, VERIFY would always read 0.90 and M7 would
+degrade to M6's end state after the full tour. The 0.85 threshold is a
+heuristic: a very thin object may let the gripper close past it and be
+missed.
+
+FINAL-ENTRY RULE (Dec 8 organiser mail): the final entry is the LAST
+scored stage-2 submission before the close, whatever its score — a
+scored M7 replaces the 0.016 even if it scores lower; a failed M7 does
+not. Dec 10 brings 5 fresh submissions.
+
+**Verified 2026-12-10 (r48):** `test_pick.py` → `M7 PICK TEST PASSED`,
+exit 0, in the project `.venv` (positronic-model-server 0.3.5; the
+client-stack checks skip there) AND re-run from an isolated copy of
+`server.py` + `test_pick.py` (exit 0). New check 16 drives the
+grasp-verified search on minimal observations: (a) object at the
+centre — one attempt, LIFT starts at call 58; (b) object at +0.06 x —
+the centre attempt reads an empty close, RETRY moves to +0.06, the
+second attempt reads the blocked grip and LIFT holds it at x = 0.46;
+(c) no object, echo grip — the tour visits +0.06 and −0.06 in x and
+ends back at the centre with the M6 end state. Check 15's end-to-end
+loop now covers the full six-attempt tour (900 steps). CI verification
+on positronic 0.4.13 (including check 15) happens in the filing run.
+
 ## Verify
 
 ```bash
 python -m venv .venv && .venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python test_pick.py   # expect: M6 PICK TEST PASSED
+.venv/bin/python test_pick.py   # expect: M7 PICK TEST PASSED
 ```
 
 ## Open items (after M4)
@@ -296,15 +349,19 @@ python -m venv .venv && .venv/bin/python -m pip install -r requirements.txt
 - Practice eval + submission run through the GitHub Actions route:
   `.github/workflows/phail-eval.yml` (workflow_dispatch) installs
   positronic 0.4.13, runs `test_pick.py`, builds + pushes
-  `ghcr.io/toniadreal/phail-policy:m6`, then files the eval with
+  `ghcr.io/toniadreal/phail-policy:m7`, then files the eval with
   `positronic eval run --eval competition.sim_stage_2_v5` using the
   `PHAIL_API_KEY` repo secret. This VM cannot run the eval itself
   (EDQUOT blocks the 0.4.13 install; the local Docker daemon cannot
   start containers). M2 was filed as submission `11661db961226a0c` and
   errored; M3 as submission `6ce148e494fb1093` and errored; M4 as
   submission `6dec5b237b6677d6` and errored; M5 as submission
-  `d16484aa09d5a8d` and errored; M6 is ready to file as the last
-  submission of Dec 9 (4 of 5 used), result awaited from the platform.
+  `d16484aa09d5a8d` and errored; M6 as submission `54f5fc391b74e563`,
+  FINISHED with score 0.016 (current final entry); M7 is ready to file
+  as the first submission of Dec 10 (5 fresh quota). The test step in
+  the workflow no longer has `continue-on-error`: a test failure stops
+  the run before any image is built or eval filed (M6's run had the
+  flag; the M7 commit removes it).
 - API key lives only as the `PHAIL_API_KEY` repo secret; never put it
   in the repo. The `/enter` page does not display the key (only a
   Rotate button); the secret holds the working key.

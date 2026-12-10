@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   eval:
-    name: Build and evaluate M6 policy
+    name: Build and evaluate M7 policy
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -42,7 +42,6 @@ jobs:
           PY
 
       - name: Run pick wire test
-        continue-on-error: true
         run: python test_pick.py
 
       - name: Diagnose how positronic reads an API key
@@ -65,10 +64,10 @@ jobs:
 
       - name: Docker build and push policy image to GHCR
         run: |
-          docker build -t ghcr.io/toniadreal/phail-policy:m6 .
-          docker push ghcr.io/toniadreal/phail-policy:m6
+          docker build -t ghcr.io/toniadreal/phail-policy:m7 .
+          docker push ghcr.io/toniadreal/phail-policy:m7
           echo "--- pushed image digest ---"
-          docker inspect --format '{{index .RepoDigests 0}}' ghcr.io/toniadreal/phail-policy:m6
+          docker inspect --format '{{index .RepoDigests 0}}' ghcr.io/toniadreal/phail-policy:m7
 
       - name: Try to make the GHCR package public
         continue-on-error: true
@@ -89,7 +88,7 @@ jobs:
           if [ -z "$POSITRONIC_PLATFORM_API_KEY" ]; then
             echo "PHAIL_API_KEY secret is not set; the eval is expected to fail on auth."
           fi
-          positronic eval run --policy-image ghcr.io/toniadreal/phail-policy:m6 --eval competition.sim_stage_2_v5
+          positronic eval run --policy-image ghcr.io/toniadreal/phail-policy:m7 --eval competition.sim_stage_2_v5
 
       - name: Show latest eval status
         if: always()

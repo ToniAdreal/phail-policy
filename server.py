@@ -1,4 +1,4 @@
-"""TwinTeleop PhAIL scripted pick policy server -- M6 (Cartesian blind pick).
+"""TwinTeleop PhAIL scripted pick policy server -- M7 (grasp-verified offset search).
 
 Speaks the Positronic policy API (protocol v3) on port 8000 with no arguments,
 per the Physical AI Competition rules (competition.phail.ai/rules):
@@ -59,6 +59,30 @@ v3 example with ``select_observation_fields`` beside the action codec),
   chunk (M6: the scheduler takes infer's answer as the chunk, a sequence
   of per-timestep records; a bare dict is iterated as its keys). Grip is a
   closure scalar in [0, 1].
+
+M7 (2026-12-10): submission 54f5fc391b74e563 (M6, filed 2026-12-09 17:02 UTC)
+FINISHED with score 0.016 (MolmoSpaces 0.010, RoboLab 0.023; run 2 h 41 min;
+failure/score mail 1a25c6364233cce3, 2026-12-09 19:59 UTC) -- the first
+TwinTeleop submission to complete instead of erroring, and the current final
+entry ahead of the Dec 13 23:59 UTC close. The blind pick scores only when
+the object sits under the start pose, so M7 adds grasp verification + an
+offset search on the SAME observation fields (no new fields, no perception):
+after CLOSE, VERIFY reads the measured ``grip``. The lab gripper fully
+closes at ~0.90 when empty (Dec 2 organiser mail); an object in the jaws
+blocks full closure, so a measured grip below GRIP_HELD_MAX means something
+is held and the policy LIFTS. If the gripper closed fully (empty), the
+policy opens it, moves to the next search offset and tries again, and ends
+the tour back at the centre -- so with an echo-style grip reading the end
+state is exactly M6's (centre pick, lift, hold). A call budget
+(MAX_SEARCH_CALLS) abandons the tour for the final centre attempt so a
+tight episode budget cannot strand the arm mid-search. The measured-grip
+reading is the one assumption M7 adds: the docs observation table lists
+``grip`` as a robot-state scalar (the gripper position, 0 = open, 1 =
+closed); if a client instead echoed the commanded target, VERIFY would
+always read 0.90 and M7 would degrade to M6's end state after the full
+tour. FINAL-ENTRY RULE (Dec 8 organiser mail): the final entry is the LAST
+scored stage-2 submission before the close, whatever its score -- a scored
+M7 replaces the 0.016 even if it scores lower; a failed M7 does not.
 
 M6 (2026-12-09): submission d16484aa09d5a8d (M5, filed 2026-12-09 14:19 UTC)
 errored after 1 min, no score, on a client-side answer fault:
@@ -185,14 +209,26 @@ M2 policy: BLIND CARTESIAN PICK. It is honest about what it does not know:
 no perception runs on this server, so the object position is unknown and the
 arm descends vertically from wherever the episode starts it, closes the
 gripper, and lifts. It scores only when the task object sits under the start
-pose. Phases, driven by the live ``ee_pose``:
+pose. M7 (see the M7 note above) keeps the same blind pick as each attempt
+but verifies the grasp from the measured grip and retries at search offsets
+around the start pose when the gripper closed empty. Phases, driven by the
+live ``ee_pose``:
   APPROACH: hold the start pose ~1 s (20 calls) so the arm settles.
   DESCEND: step the target down 0.01 m/call, keeping x/y/quaternion at the
-    start pose, until the floor (start_z - 0.25 m). M5 removed the
+    current attempt offset, until the floor (start_z - 0.25 m). M5 removed the
     wrench-force contact stop: the MolmoSpaces client sends no
     ``robot_state.ee_wrench`` (see M5 note), so the descent is fixed-depth.
   CLOSE: hold position, grip -> 0.90 (lab gripper fully closed ~0.90, per the
     Dec 2 organiser mail), for 10 calls.
+  VERIFY (M7): read the measured ``grip`` once the gripper has settled. A
+    reading below GRIP_HELD_MAX (0.85) means an object blocks full closure,
+    so the grasp held and the policy goes to LIFT. A reading at/above it
+    means the gripper closed empty, so the policy goes to RETRY -- unless
+    this is the last attempt or the search call budget is spent, in which
+    case it goes to LIFT anyway (final centre attempt, M6 end state).
+  RETRY (M7): open the gripper, rise to the start height, shift x/y to the
+    next search offset, then DESCEND. At most RETRY_MAX_CALLS calls; the
+    move then proceeds regardless.
   LIFT: step the target up 0.01 m/call to start_z + 0.05 m, grip held 0.90.
   HOLD: keep the lifted pose.
 Safety: every target is clamped to a box around the start pose
@@ -222,11 +258,15 @@ NUM_JOINTS = 7
 APPROACH = "approach"
 DESCEND = "descend"
 CLOSE = "close"
+VERIFY = "verify"      # M7: read the measured grip, held or empty?
+RETRY = "retry"        # M7: open, rise, shift to the next search offset
 LIFT = "lift"
 HOLD = "hold"
 
 APPROACH_CALLS = 20      # ~1 s at the 20 fps chunked schedule
 CLOSE_CALLS = 10         # ~0.5 s to let the gripper finish closing
+VERIFY_CALLS = 1         # the gripper settled during CLOSE; one read decides
+RETRY_MAX_CALLS = 40     # move to the next offset, then descend regardless
 DESCEND_STEP = 0.01      # m per call (0.20 m/s at 20 fps)
 LIFT_STEP = 0.01         # m per call
 DESCEND_MAX = 0.25       # m below the start height, hard floor
@@ -237,10 +277,23 @@ FLOOR_EPS = 1e-6         # m tolerance on the floor check: float32
 LIFT_HEIGHT = 0.05       # m above the start height at the end of LIFT
 GRIP_CLOSED = 0.90       # lab gripper fully closed at ~0.90 (Dec 2 mail)
 GRIP_OPEN = 0.0
+GRIP_HELD_MAX = 0.85     # M7: measured grip below this after CLOSE means an
+                         # object blocks full closure, so the grasp held.
+                         # Empty closes to ~0.90; a thin object may read
+                         # above this and be missed -- a documented
+                         # heuristic, not a measurement.
 MAX_STEP = 0.02          # m per call, hard cap on target motion
 BOX_XY = 0.10            # m around the start pose, horizontal
 BOX_Z_BELOW = 0.30       # m below the start pose
 BOX_Z_ABOVE = 0.20       # m above the start pose
+# M7: search offsets (dx, dy) in metres around the start pose, tried in
+# order. The tour ends back at the centre, so the worst case (no object
+# found, or a grip reading that echoes the command) ends exactly where M6
+# ended: a centre pick, lift, hold. All offsets sit inside the BOX_XY clamp.
+SEARCH_OFFSETS = [(0.0, 0.0), (0.06, 0.0), (-0.06, 0.0), (0.0, 0.06), (0.0, -0.06), (0.0, 0.0)]
+MAX_SEARCH_CALLS = 300  # M7: past this, abandon the tour for the final
+                         # centre attempt so a tight episode budget cannot
+                         # strand the arm mid-search.
 
 # The end-effector frame, declared once and used for both the
 # change_ee_frame component and the handshake metadata below. The platform
@@ -349,6 +402,14 @@ class PickSession(Session):
         self.home_quat = None
         self.target_xyz = None
         self.target_grip = GRIP_OPEN
+        # M7: which search offset the current attempt uses. The attempt's
+        # x/y is home_xy + SEARCH_OFFSETS[attempt]; the tour ends at the
+        # centre (last entry), so the worst case is M6's end state.
+        self.attempt = 0
+
+    def _offset_xy(self):
+        dx, dy = SEARCH_OFFSETS[self.attempt]
+        return self.home_xyz[0] + dx, self.home_xyz[1] + dy
 
     def _latch_home(self, observation):
         pose = _pose(observation)
@@ -406,18 +467,50 @@ class PickSession(Session):
             # Fixed-depth descent: no wrench contact stop (M5 -- the
             # MolmoSpaces client sends no robot_state.ee_wrench, so the
             # policy cannot sense contact; it descends to the floor).
+            # M7: descend toward the current attempt's offset. RETRY
+            # already moved the target there; if it exited early on its
+            # call cap, the step cap still converges x/y while descending.
+            ox, oy = self._offset_xy()
             floor = self.home_xyz[2] - DESCEND_MAX
             if measured_xyz[2] <= floor + FLOOR_EPS:
                 self._set_phase(CLOSE)
             else:
-                goal = self.target_xyz.copy()
-                goal[2] = max(goal[2] - DESCEND_STEP, floor)
+                goal = np.array([ox, oy, max(self.target_xyz[2] - DESCEND_STEP, floor)], dtype=np.float32)
                 self._step_toward(goal)
         elif self.phase == CLOSE:
             self.target_xyz = self.target_xyz.copy()
             self.target_grip = GRIP_CLOSED
             if self.phase_calls >= CLOSE_CALLS:
+                self._set_phase(VERIFY)
+        elif self.phase == VERIFY:
+            # M7: the gripper settled during CLOSE, so the measured grip
+            # now says whether something blocks full closure. A missing
+            # or non-finite grip reads 0.0 (see _grip), which is below the
+            # threshold and therefore proceeds to LIFT -- the M6 end state.
+            measured_grip = _grip(observation)
+            last_attempt = self.attempt >= len(SEARCH_OFFSETS) - 1
+            if measured_grip < GRIP_HELD_MAX or last_attempt or self.calls > MAX_SEARCH_CALLS:
                 self._set_phase(LIFT)
+            else:
+                # Advance the attempt exactly once, here -- RETRY runs
+                # once per call and must not advance it again.
+                self.attempt += 1
+                self._set_phase(RETRY)
+        elif self.phase == RETRY:
+            # M7: open the gripper, rise to the start height and shift to
+            # the next search offset (already selected in VERIFY), then
+            # descend. The step cap keeps each call's motion <= MAX_STEP;
+            # the call cap keeps a stuck move from looping forever.
+            self.target_grip = GRIP_OPEN
+            ox, oy = self._offset_xy()
+            goal = np.array([ox, oy, self.home_xyz[2]], dtype=np.float32)
+            self._step_toward(goal)
+            if self.phase_calls >= RETRY_MAX_CALLS or (
+                abs(self.target_xyz[0] - ox) < 1e-6
+                and abs(self.target_xyz[1] - oy) < 1e-6
+                and abs(self.target_xyz[2] - self.home_xyz[2]) < 1e-6
+            ):
+                self._set_phase(DESCEND)
         elif self.phase == LIFT:
             self.target_grip = GRIP_CLOSED
             goal = self.target_xyz.copy()
@@ -450,7 +543,7 @@ class PickModel(Model):
             parameters={},
             metadata={
                 "policy": "twinteleop-scripted-pick",
-                "policy_version": "m6",
+                "policy_version": "m7",
                 # The platform client reads ee_frames from the handshake
                 # metadata and compares them per key against the client
                 # stack's frames (RemotePolicy._server_frames). The two

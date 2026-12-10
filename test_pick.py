@@ -1,4 +1,4 @@
-"""Local wire test for the PhAIL scripted pick policy server (M6).
+"""Local wire test for the PhAIL scripted pick policy server (M7).
 
 No simulator, no GPU, no network: starts the server in-process on an
 ephemeral port and drives it with the raw WebSocket client wire from
@@ -9,6 +9,11 @@ The test simulates a perfectly tracking arm: each observation reports the
 previously commanded target as the measured end-effector pose. That tests
 the POLICY LOGIC (phase machine, step caps, gripper timing, safety clamps),
 not the robot or the simulator; a real score still needs the practice eval.
+The simulated gripper reports a MEASURED grip: commanding close (0.90) with
+an object under the jaws reads 0.60 (the object blocks full closure), while
+an empty close reads 0.90 -- the M7 VERIFY signal. An echo-mode drive
+(measured grip = commanded grip) models a client that echoes the command
+instead of measuring the gripper.
 
 Checks:
 1. handshake reaches READY on protocol v3 and the handshake meta carries the
@@ -20,7 +25,8 @@ Checks:
    and runs all the way to the floor (start_z - 0.25 m): M5 has no
    wrench-force contact stop, because the MolmoSpaces client sends no
    ``robot_state.ee_wrench``;
-4. CLOSE holds position with grip 0.90 for 10 calls;
+4. CLOSE holds position with grip 0.90 for 10 calls, then VERIFY reads the
+   measured grip (0.60 with an object under the jaws) and proceeds to LIFT;
 5. LIFT raises z by 0.01 m/call to start_z + 0.05 with grip held 0.90, then
    HOLD keeps the lifted pose;
 6. a faulted arm (status 3) holds its target, and DESCEND never goes below
@@ -65,7 +71,18 @@ Checks:
     (``ValueError: dictionary update sequence element #0 has length 1; 2
     is required`` from ``TrajectoryPlayer``, because the server answered a
     bare dict instead of a chunk). Skipped without the ``positronic``
-    package.
+    package. (M7: the drive uses echo grip, so the policy runs the full
+    offset tour before the final centre attempt; the loop is long enough
+    for all six attempts.)
+16. (M7) the grasp-verified offset search, on minimal observations:
+    (a) object under the start pose: one attempt, VERIFY reads the blocked
+    grip (0.60) and LIFT starts immediately after the single VERIFY call;
+    (b) object at +0.06 m in x: the centre attempt reads an empty close
+    (0.90), RETRY moves to +0.06, the second attempt reads 0.60 and LIFT
+    holds the object at x = start_x + 0.06;
+    (c) no object anywhere, echo grip: the tour visits +0.06 and -0.06 in
+    x and ends back at the centre with the M6 end state (lifted pose,
+    grip 0.90).
 
 Run: ``python test_pick.py`` (exit 0 = pass). Needs the venv in this dir:
 ``python -m venv .venv && .venv/bin/python -m pip install -r requirements.txt``.
@@ -119,6 +136,22 @@ def _minimal_observation(pose, grip=0.0, status=0):
         "robot_state.status": np.int64(status),
         "grip": np.float32(grip),
     }
+
+
+def _sim_grip_for(cmd_grip, xyz, object_xy, echo=False):
+    """Measured gripper position for the simulated rig. Commanding open
+    reads 0.0. Commanding close (0.90) with an object within 0.02 m of the
+    jaws reads 0.60 -- the object blocks full closure -- while an empty
+    close reads 0.90. That difference is the M7 VERIFY signal. With
+    echo=True the measured grip just echoes the commanded grip, modelling
+    a client that reports the command instead of measuring the gripper."""
+    if echo:
+        return float(cmd_grip)
+    if cmd_grip <= 0.0:
+        return 0.0
+    if object_xy is not None and abs(xyz[0] - object_xy[0]) <= 0.02 and abs(xyz[1] - object_xy[1]) <= 0.02:
+        return 0.60
+    return 0.90
 
 
 class Peer:
@@ -316,7 +349,10 @@ def main():
         _grip = 0.0
         _phases = []
         try:
-            for _i in range(200):
+            # M7: echo grip runs the full six-attempt offset tour before
+            # the final centre attempt, so the loop must cover ~340 calls
+            # at roughly two steps per call.
+            for _i in range(900):
                 _clock[0] += 50_000_000  # 50 ms per step at 20 fps
                 _step = _stack_run.send(_minimal_observation(_measured, grip=_grip))
                 _time.sleep(0.002)  # let the infer worker finish
@@ -348,16 +384,19 @@ def main():
         print("serialized-declaration end-to-end OK: full pick through the client stack, "
               "typed CartesianPosition commands at every step")
 
-    # Drive the episode with perfect tracking: measured pose = last target.
+    # Drive the episode with perfect tracking: measured pose = last target,
+    # measured grip from the gripper model with an object under the start
+    # pose (M7: VERIFY must read the blocked grip, 0.60, and lift at once).
     measured = HOME.copy()
     grip = 0.0
+    object_xy = (float(HOME[0]), float(HOME[1]))
 
     def call(status=0):
         nonlocal measured, grip
         answer = first.infer(_synthetic_observation(measured, grip=grip, status=status))
         action = _action(answer)
         measured = action[:7].copy()
-        grip = float(action[7])
+        grip = _sim_grip_for(float(action[7]), measured, object_xy)
         return action
 
     # 2. APPROACH: 20 calls holding the start pose, gripper open.
@@ -397,6 +436,14 @@ def main():
         np.testing.assert_allclose(action[2], prev_z, atol=1e-6)
         np.testing.assert_allclose(action[7], 0.90, atol=1e-6)
     print("close OK: 10 calls holding position, grip 0.90")
+
+    # M7 VERIFY: one call reading the measured grip (0.60, blocked by the
+    # object under the start pose), so the policy proceeds to LIFT at once
+    # instead of retrying. The action still holds the floor pose, grip 0.90.
+    action = call()
+    np.testing.assert_allclose(action[2], prev_z, atol=1e-6)
+    np.testing.assert_allclose(action[7], 0.90, atol=1e-6)
+    print("verify OK: blocked grip 0.60 read, LIFT follows, no retry")
 
     # 5. LIFT: 0.01 m/call up to start_z + 0.05 = 0.40, grip held 0.90.
     for i in range(30):
@@ -465,13 +512,14 @@ def main():
     home4 = np.array([0.45, -0.05, 0.40, 1.0, 0.0, 0.0, 0.0], dtype=np.float32)
     measured4 = home4.copy()
     grip4 = 0.0
+    object4 = (float(home4[0]), float(home4[1]))
 
     def call4(status=0):
         nonlocal measured4, grip4
         answer = fourth.infer(_minimal_observation(measured4, grip=grip4, status=status))
         action = _action(answer)
         measured4 = action[:7].copy()
-        grip4 = float(action[7])
+        grip4 = _sim_grip_for(float(action[7]), measured4, object4)
         return action
 
     for i in range(20):  # approach
@@ -492,6 +540,9 @@ def main():
     for i in range(9):  # close
         action = call4()
         np.testing.assert_allclose(action[7], 0.90, atol=1e-6)
+    action = call4()  # M7 VERIFY: blocked grip 0.60, LIFT follows, no retry
+    np.testing.assert_allclose(action[2], prev_z, atol=1e-6)
+    np.testing.assert_allclose(action[7], 0.90, atol=1e-6)
     for i in range(30):  # lift to start_z + 0.05 = 0.45
         action = call4()
         np.testing.assert_allclose(action[2], prev_z + 0.01, atol=1e-6)
@@ -502,6 +553,77 @@ def main():
     np.testing.assert_allclose(action[7], 0.90, atol=1e-6)
     print("minimal-observation pick OK: full pick on ee_pose + status + grip only")
 
+    # 16. (M7) The grasp-verified offset search, on minimal observations.
+    # A drive helper: perfect tracking + the gripper model; echo=True
+    # models a client that echoes the commanded grip instead of measuring.
+    def drive_search(home, object_xy, max_calls, echo=False):
+        peer = Peer(connect())
+        measured_s = np.asarray(home, dtype=np.float32).copy()
+        grip_s = 0.0
+        trace = []
+
+        def call_s(status=0):
+            nonlocal measured_s, grip_s
+            answer = peer.infer(_minimal_observation(measured_s, grip=grip_s, status=status))
+            action = _action(answer)
+            measured_s = action[:7].copy()
+            grip_s = _sim_grip_for(float(action[7]), measured_s, object_xy, echo=echo)
+            trace.append((float(action[0]), float(action[1]), float(action[2]), float(action[7])))
+            return action
+
+        for _ in range(max_calls):
+            call_s()
+        return peer, trace
+
+    def first_lift(trace, floor_z):
+        """Index of the first LIFT call: z rises off the floor while the
+        gripper is closed (0.90). APPROACH sits at the start height, so a
+        plain 'z > floor' test would fire at index 0; and RETRY also
+        rises off the floor, but with the gripper open (0.0), so the grip
+        condition is what separates LIFT from RETRY."""
+        for i in range(1, len(trace)):
+            if (trace[i][2] > floor_z + 1e-6 and trace[i - 1][2] <= floor_z + 1e-6
+                    and abs(trace[i][3] - 0.90) < 1e-6):
+                return i
+        return None
+
+    # (a) Object under the start pose: one attempt. APPROACH 20 + DESCEND
+    # 25 + floor-transition 1 + CLOSE 10 + VERIFY 1 = 57 calls before the
+    # first LIFT call raises z.
+    home_a = np.array([0.40, 0.00, 0.35, 1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    peer_a, trace_a = drive_search(home_a, (0.40, 0.00), 100)
+    assert len(trace_a) == 100, len(trace_a)
+    first_lift_a = first_lift(trace_a, 0.10)
+    assert first_lift_a == 57, first_lift_a
+    assert abs(trace_a[-1][0] - 0.40) < 1e-6 and abs(trace_a[-1][1] - 0.00) < 1e-6, trace_a[-1]
+    assert abs(trace_a[-1][2] - 0.40) < 1e-6 and abs(trace_a[-1][3] - 0.90) < 1e-6, trace_a[-1]
+    peer_a.close()
+    print("search (a) OK: object at centre, one attempt, LIFT starts at call 58")
+
+    # (b) Object at +0.06 m in x: the centre attempt reads an empty close,
+    # RETRY moves to +0.06, the second attempt reads the blocked grip and
+    # LIFT holds the object there.
+    home_b = np.array([0.40, 0.00, 0.35, 1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    peer_b, trace_b = drive_search(home_b, (0.46, 0.00), 250)
+    assert max(x for x, _, _, _ in trace_b) >= 0.455, trace_b[::25]
+    assert abs(trace_b[-1][0] - 0.46) < 1e-6 and abs(trace_b[-1][1] - 0.00) < 1e-6, trace_b[-1]
+    assert abs(trace_b[-1][2] - 0.40) < 1e-6 and abs(trace_b[-1][3] - 0.90) < 1e-6, trace_b[-1]
+    first_lift_b = first_lift(trace_b, 0.10)
+    assert first_lift_b is not None and first_lift_b > 57, first_lift_b  # a retry happened before lifting
+    peer_b.close()
+    print("search (b) OK: object at +0.06 x, retry finds it, LIFT holds it at x=0.46")
+
+    # (c) No object anywhere, echo grip: the tour visits +0.06 and -0.06
+    # in x and ends back at the centre with the M6 end state.
+    home_c = np.array([0.40, 0.00, 0.35, 1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    peer_c, trace_c = drive_search(home_c, None, 600, echo=True)
+    assert max(x for x, _, _, _ in trace_c) >= 0.455, trace_c[::50]
+    assert min(x for x, _, _, _ in trace_c) <= 0.345, trace_c[::50]
+    assert abs(trace_c[-1][0] - 0.40) < 1e-6 and abs(trace_c[-1][1] - 0.00) < 1e-6, trace_c[-1]
+    assert abs(trace_c[-1][2] - 0.40) < 1e-6 and abs(trace_c[-1][3] - 0.90) < 1e-6, trace_c[-1]
+    peer_c.close()
+    print("search (c) OK: no object, echo grip, full tour ends at centre like M6")
+
     first.close()
     second.close()
     third.close()
@@ -510,7 +632,7 @@ def main():
     thread.join(10)
     assert not thread.is_alive(), "server thread did not stop"
     assert not errors, errors
-    print("M6 PICK TEST PASSED")
+    print("M7 PICK TEST PASSED")
 
 
 if __name__ == "__main__":
