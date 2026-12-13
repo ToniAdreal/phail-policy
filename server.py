@@ -93,7 +93,7 @@ BOX_XY = 0.10            # m around the start pose, horizontal
 BOX_Z_BELOW = 0.30       # m below the start pose
 BOX_Z_ABOVE = 0.20       # m above the start pose
 SEARCH_OFFSETS = [(0.0, 0.0), (0.06, 0.0), (-0.06, 0.0), (0.0, 0.06), (0.0, -0.06), (0.0, 0.0)]
-MAX_SEARCH_CALLS = 300   # M7: past this, abandon the tour for the final centre attempt
+MAX_SEARCH_CALLS = 380  # M8.1: one extra (servo) attempt of headroom   # M7: past this, abandon the tour for the final centre attempt
 
 # M8 vision constants.
 PROBE_STEP = 0.03        # m, probe displacement per axis
@@ -357,13 +357,22 @@ class PickSession(Session):
         self.servo_moving = False
         self._set_phase(SERVO)
 
-    def _finish_servo(self):
+    def _finish_servo(self, converged=True):
+        # M8.1: the servo point is PREPENDED to the full M7 tour, never
+        # substituted for it. M8's tour-around-servo-point could destroy
+        # M7 coverage when the servo point was wrong (an object at
+        # home+0.06x is unreachable from a servo point at home-0.05x);
+        # prepending keeps every M7 attempt and adds one vision-guided
+        # attempt in front. An unconverged servo (blob lost or iteration
+        # cap hit without centring) is not trusted even as an extra
+        # attempt: plain M7.
+        if not converged:
+            self._vision_off()
+            return
         sx, sy = float(self.servo_offset[0]), float(self.servo_offset[1])
         lim = BOX_XY - 0.01
-        tour = [(sx, sy), (sx + 0.06, sy), (sx - 0.06, sy), (sx, sy + 0.06), (sx, sy - 0.06), (0.0, 0.0)]
-        self.offsets = [
-            (min(max(dx, -lim), lim), min(max(dy, -lim), lim)) for dx, dy in tour
-        ]
+        servo = (min(max(sx, -lim), lim), min(max(sy, -lim), lim))
+        self.offsets = [servo] + list(SEARCH_OFFSETS)
         self.attempt = 0
         self._set_phase(DESCEND)
 
@@ -428,17 +437,16 @@ class PickSession(Session):
                     self.servo_settle = 0
                     found = _blob_centroid(observation.get("image.wrist"))
                     if found is None:
-                        # Lost the blob: keep the current offset if we
-                        # already moved toward it, else plain M7.
-                        if self.servo_iters == 0:
-                            self._vision_off()
-                        else:
-                            self._finish_servo()
+                        # M8.1: a lost blob means the servo point is
+                        # untrusted; plain M7, no servo attempt.
+                        self._vision_off()
                     else:
                         cx, cy, w, h = found
                         err = np.array([w / 2.0 - cx, h / 2.0 - cy])
-                        if np.linalg.norm(err) < SERVO_DONE_FRAC * w or self.servo_iters >= SERVO_MAX_ITERS:
-                            self._finish_servo()
+                        if np.linalg.norm(err) < SERVO_DONE_FRAC * w:
+                            self._finish_servo(converged=True)
+                        elif self.servo_iters >= SERVO_MAX_ITERS:
+                            self._finish_servo(converged=False)
                         else:
                             move = self.jac_inv @ err
                             norm = float(np.linalg.norm(move))
@@ -453,32 +461,6 @@ class PickSession(Session):
                 self.servo_settle = 0
         elif self.phase == DESCEND:
             self.target_grip = GRIP_OPEN
-            # M8: one gated re-centring halfway down, on the first attempt
-            # only. Pixels-per-metre scales with 1/height above the table;
-            # the floor (home - DESCEND_MAX) approximates the table.
-            if (
-                self.vision_ok
-                and not self.mid_corrected
-                and self.attempt == 0
-                and measured_xyz[2] <= self.home_xyz[2] - MID_DESCENT_Z
-            ):
-                self.mid_corrected = True
-                found = _blob_centroid(observation.get("image.wrist"))
-                if found is not None:
-                    cx, cy, w, h = found
-                    err = np.array([w / 2.0 - cx, h / 2.0 - cy])
-                    if np.linalg.norm(err) >= SERVO_DONE_FRAC * w:
-                        scale = DESCEND_MAX / max(DESCEND_MAX - MID_DESCENT_Z, 0.05)
-                        move = (self.jac_inv / scale) @ err
-                        norm = float(np.linalg.norm(move))
-                        if norm > MID_STEP_MAX:
-                            move = move * (MID_STEP_MAX / norm)
-                        lim = BOX_XY - 0.01
-                        dx, dy = self.offsets[0]
-                        self.offsets[0] = (
-                            float(min(max(dx + move[0], -lim), lim)),
-                            float(min(max(dy + move[1], -lim), lim)),
-                        )
             ox, oy = self._offset_xy()
             floor = self.home_xyz[2] - DESCEND_MAX
             if measured_xyz[2] <= floor + FLOOR_EPS:
@@ -534,7 +516,7 @@ class PickModel(Model):
             parameters={},
             metadata={
                 "policy": "twinteleop-scripted-pick",
-                "policy_version": "m8",
+                "policy_version": "m8.1",
                 "ee_frames": _ee_frames(),
             },
         )

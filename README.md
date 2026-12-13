@@ -370,11 +370,31 @@ re-runs the full-stack checks in the filing run. Filed 2026-12-13 ahead
 of the 23:59 UTC close; score awaited — a scored M8 replaces the M7
 final entry, an errored one does not.
 
+## M8.1 — servo attempt prepended to the M7 tour (2026-12-13)
+
+M8 submission `6067a507838d0bf2` partial scores at 06:34 UTC:
+molmo.stage_2 0.02 (level with M7), robolab.stage_2 0.0383 (M7: 0.0483),
+lab evals still running (M6/M7 lab scores were 0.0; M8 has no place
+phase, so ~0 expected) — projected Total ≈ 0.0139, below M7's 0.0163.
+Diagnosis: M8's tour-around-the-servo-point can destroy M7 coverage
+when the servo point is wrong (an object at home+0.06x is unreachable
+from a servo point at home−0.05x), and the mid-descent correction was
+unproven. M8.1 fixes the structure: a converged servo point is
+PREPENDED as one extra attempt in front of the full M7 tour; an
+unconverged or lost servo falls back to plain M7; the mid-descent
+correction is removed. Verified 2026-12-13: `M8.1 PICK TEST PASSED`
+incl. new check 17c (decoy blob at −0.05x, object at +0.06x: servo
+attempt fails, M7 tour still grasps). Filed 2026-12-13; if M8.1 scores
+below M7, the M7 image (sha256:bff3ba5c…) is re-filed last so the final
+entry stands at the better policy — the final-entry rule (last scored
+submission sent before the close) makes submission order the team's
+choice of final policy, disclosed here rather than hidden.
+
 ## Verify
 
 ```bash
 python -m venv .venv && .venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python test_pick.py   # expect: M8 PICK TEST PASSED
+.venv/bin/python test_pick.py   # expect: M8.1 PICK TEST PASSED
 ```
 
 ## Open items (after M4)

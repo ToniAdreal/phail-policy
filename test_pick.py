@@ -661,7 +661,7 @@ def main():
             img[(xx - px[0]) ** 2 + (yy - px[1]) ** 2 <= 100] = (220, 30, 30)
         return img
 
-    def drive_vision(home, object_xy, max_calls, static_blob=False):
+    def drive_vision(home, object_xy, max_calls, static_blob=False, image_xy=None):
         peer = Peer(connect())
         measured_v = np.asarray(home, dtype=np.float32).copy()
         grip_v = 0.0
@@ -675,7 +675,7 @@ def main():
                 img[20:34, 20:34] = (220, 30, 30)  # clutter fixed in pixels
                 obs["image.wrist"] = img
             else:
-                obs["image.wrist"] = _wrist_image(measured_v, object_xy, float(home[2]))
+                obs["image.wrist"] = _wrist_image(measured_v, image_xy if image_xy is not None else object_xy, float(home[2]))
             answer = peer.infer(obs)
             action = _action(answer)
             measured_v = action[:7].copy()
@@ -707,6 +707,17 @@ def main():
     peer_w.close()
     print("vision (b) OK: static clutter -> degenerate Jacobian -> vision off -> M7 tour grasps at +0.06 x")
 
+    # (c) M8.1 coverage: the wrist image shows a decoy blob at (-0.05, 0)
+    # while the graspable object sits at (+0.06, 0). The servo attempt at
+    # the decoy fails, and the prepended-tour design must still find the
+    # object on the M7 +0.06 attempt -- M8's tour-around-servo-point
+    # could not reach it from -0.05.
+    peer_x, trace_x = drive_vision(home_v, (0.46, 0.00), 400, image_xy=(0.35, 0.00))
+    assert abs(trace_x[-1][0] - 0.46) < 1e-6 and abs(trace_x[-1][1] - 0.00) < 1e-6, trace_x[-1]
+    assert abs(trace_x[-1][2] - 0.40) < 1e-6 and abs(trace_x[-1][3] - 0.90) < 1e-6, trace_x[-1]
+    peer_x.close()
+    print("vision (c) OK: decoy servo point fails, prepended M7 tour still grasps at +0.06 x")
+
     first.close()
     second.close()
     third.close()
@@ -715,7 +726,7 @@ def main():
     thread.join(10)
     assert not thread.is_alive(), "server thread did not stop"
     assert not errors, errors
-    print("M8 PICK TEST PASSED")
+    print("M8.1 PICK TEST PASSED")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,35 @@
+name: PhAIL refile pinned image
+
+on:
+  workflow_dispatch:
+    inputs:
+      image:
+        description: "Pinned policy image (name@sha256:digest) to file on competition.sim_stage_2_v5"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  refile:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Positronic
+        run: python -m pip install positronic==0.4.13
+
+      - name: File eval on competition.sim_stage_2_v5
+        env:
+          POSITRONIC_PLATFORM_API_KEY: ${{ secrets.PHAIL_API_KEY }}
+        run: positronic eval run --policy-image "${{ inputs.image }}" --eval competition.sim_stage_2_v5
+
+      - name: Eval list
+        if: always()
+        continue-on-error: true
+        env:
+          POSITRONIC_PLATFORM_API_KEY: ${{ secrets.PHAIL_API_KEY }}
+        run: positronic eval list
