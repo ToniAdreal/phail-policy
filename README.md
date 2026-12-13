@@ -390,6 +390,24 @@ entry stands at the better policy — the final-entry rule (last scored
 submission sent before the close) makes submission order the team's
 choice of final policy, disclosed here rather than hidden.
 
+## Final scores (2026-12-13, close 23:59 UTC)
+
+- M8 `6067a507838d0bf2` FINISHED: molmo.stage_2 0.02, molmo.lab_v5 0.0,
+  robolab.stage_2 0.0383, robolab.lab_v5 0.0 → Total ≈ 0.0139.
+- M8.1 `301ac5b971180ffc` FINISHED 10:27 UTC: molmo.stage_2 0.02,
+  molmo.lab_v5 0.0, robolab.stage_2 0.04833333432674408,
+  robolab.lab_v5 0.0 → Total ≈ 0.0163, identical to M7 on every eval.
+  The prepended servo attempt changed no scored episode outcome versus
+  M7 (vision either stayed off or its attempts matched the tour's), but
+  it restored the robolab.stage_2 points M8's tour-around-servo-point
+  had lost. M8.1 is the final entry; no M7 refile was needed.
+- Honest read: wrist-camera blob servoing did not beat the blind
+  grasp-verified tour on this board. Lab tasks stayed 0 across M6-M8.1
+  (no place phase), and standard-task gains need object-level
+  perception (task-conditioned detection + placement), not colour-blob
+  centring. The M8/M8.1 code, tests and this analysis stand as the
+  portfolio record of the attempt.
+
 ## Verify
 
 ```bash
