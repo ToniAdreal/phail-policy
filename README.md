@@ -337,11 +337,44 @@ ends back at the centre with the M6 end state. Check 15's end-to-end
 loop now covers the full six-attempt tour (900 steps). CI verification
 on positronic 0.4.13 (including check 15) happens in the filing run.
 
+## M8 — wrist-camera visual servo (done 2026-12-13, filing today)
+
+M7 submission `74865c0b939777c3` (filed 2026-12-10 04:15 UTC) FINISHED
+with molmo.stage_2 0.02, molmo.lab_v5 0.0, robolab.stage_2 0.0483,
+robolab.lab_v5 0.0 (platform status read 2026-12-13 via the fixed
+`phail-status.yml`, run 49064238083) — Total ≈ 0.0163, level with M6.
+The blind offset search did not move the board, so M8 adds perception on
+one new field, `image.wrist`, which the wire contract guarantees for
+every eval target (unlike `robot_state.ee_wrench`, whose conditional
+presence errored M4/M5). Design is fallback-first:
+
+- PROBE measures the pixel-per-metre Jacobian by moving the EE +0.03 m
+  in x then y and tracking the blob centroid — no camera calibration or
+  sign convention is assumed.
+- SERVO centres the blob under the gripper with `J^-1` moves; the servo
+  point becomes attempt 0 and the M7 tour runs around it, still ending
+  at the home centre.
+- One gated mid-descent re-centring (Jacobian rescaled by height ratio).
+- Detection is colour-agnostic (border-median background, bottom strip
+  excluded for the gripper fingers). Any failure — no blob, degenerate
+  Jacobian, exception — turns vision off and the policy is exactly M7.
+
+**Verified 2026-12-13:** `test_pick.py` → `M8 PICK TEST PASSED`, exit 0,
+in the project `.venv` and re-run from an isolated copy. New check 17
+drives a synthetic wrist camera (height-scaled pinhole model, finger
+occlusion in the bottom strip): (a) object at (+0.05, −0.04), unreachable
+by any M7 tour offset, is grasped on attempt 0 after probe + servo;
+(b) a pixel-static clutter blob yields a degenerate Jacobian, vision
+turns off, and the M7 tour grasps at +0.06 x. CI (positronic 0.4.13)
+re-runs the full-stack checks in the filing run. Filed 2026-12-13 ahead
+of the 23:59 UTC close; score awaited — a scored M8 replaces the M7
+final entry, an errored one does not.
+
 ## Verify
 
 ```bash
 python -m venv .venv && .venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python test_pick.py   # expect: M7 PICK TEST PASSED
+.venv/bin/python test_pick.py   # expect: M8 PICK TEST PASSED
 ```
 
 ## Open items (after M4)

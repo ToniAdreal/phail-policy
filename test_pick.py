@@ -60,7 +60,7 @@ Checks:
     ee_wrench anywhere: the policy must not depend on any field a client
     will not send.
 14. (M5) ``SelectObservationFields`` built from the declared mapping encodes
-    a full raw rig observation to exactly the three selected fields,
+    a full raw rig observation to exactly the four selected fields,
     identity keys. Skipped without the ``positronic`` package.
 15. (M6) the declared stack, built from its SERIALIZED form exactly as the
     platform client builds it (``from_spec`` on the handshake meta) and
@@ -111,6 +111,12 @@ EXPECTED_EE_FRAMES = {
 }
 
 
+def _table_image():
+    """A uniform tabletop wrist image: no blob, so M8 vision turns itself
+    off in PROBE and the policy is exactly M7."""
+    return np.full((64, 64, 3), 120, dtype=np.uint8)
+
+
 def _synthetic_observation(pose, grip=0.0, status=0):
     """A raw rig observation as the client would send it -- deliberately
     WITHOUT robot_state.ee_wrench: the MolmoSpaces client sends no such
@@ -122,7 +128,7 @@ def _synthetic_observation(pose, grip=0.0, status=0):
         "robot_state.ee_pose": np.asarray(pose, dtype=np.float32),
         "robot_state.status": np.int64(status),
         "grip": np.float32(grip),
-        "image.wrist": np.zeros((2, 2, 3), dtype=np.uint8),
+        "image.wrist": _table_image(),
         "image.exterior": np.zeros((2, 2, 3), dtype=np.uint8),
         "image.exterior_2": np.zeros((2, 2, 3), dtype=np.uint8),
     }
@@ -130,11 +136,12 @@ def _synthetic_observation(pose, grip=0.0, status=0):
 
 def _minimal_observation(pose, grip=0.0, status=0):
     """Exactly what the client sends after the observation codec selects:
-    only the three fields in OBSERVATION_FIELDS, identity keys."""
+    only the four fields in OBSERVATION_FIELDS, identity keys."""
     return {
         "robot_state.ee_pose": np.asarray(pose, dtype=np.float32),
         "robot_state.status": np.int64(status),
         "grip": np.float32(grip),
+        "image.wrist": _table_image(),
     }
 
 
@@ -251,11 +258,11 @@ def main():
     select_args = par_by_name["select_observation_fields"]["args"]
     assert select_args["mapping"] == OBSERVATION_FIELDS, select_args
     assert set(OBSERVATION_FIELDS) == {
-        "robot_state.ee_pose", "robot_state.status", "grip",
+        "robot_state.ee_pose", "robot_state.status", "grip", "image.wrist",
     }, OBSERVATION_FIELDS
     assert "robot_state.ee_wrench" not in OBSERVATION_FIELDS, OBSERVATION_FIELDS
     print("declaration OK: action args explicit, ee_frames derived with offsets, "
-          "observation codec selects exactly the policy's three fields (no wrench)")
+          "observation codec selects exactly the policy's four fields (no wrench)")
 
     # 11. (M5) The declared stack builds as the platform client builds it:
     # each codec from its spec args. Skipped when the positronic package
@@ -294,7 +301,7 @@ def main():
               "_server_frames passes, merged frames identical")
 
     # 14. (M5) The declared observation codec encodes a full raw rig
-    # observation to exactly the three selected fields, identity keys.
+    # observation to exactly the four selected fields, identity keys.
     try:
         from positronic.policy.codecs import SelectObservationFields
     except ImportError:
@@ -305,7 +312,7 @@ def main():
         assert set(encoded) == set(OBSERVATION_FIELDS), encoded
         for name in OBSERVATION_FIELDS:
             np.testing.assert_array_equal(encoded[name], _synthetic_observation(HOME)[name])
-        print("observation-codec encode OK: full raw observation -> exactly the three selected fields")
+        print("observation-codec encode OK: full raw observation -> exactly the four selected fields")
 
     # 15. (M6) The declared stack, built from its SERIALIZED form exactly as
     # the platform client builds it and driven end-to-end through
@@ -405,6 +412,14 @@ def main():
         np.testing.assert_allclose(action[:7], HOME, atol=1e-6)
         np.testing.assert_allclose(action[7], 0.0, atol=1e-6)
     print("approach OK: 20 calls holding start pose, grip open")
+
+    # M8 PROBE on a blob-free wrist image: 3 settle calls holding home,
+    # then vision turns itself off and DESCEND (M7) begins.
+    for i in range(3):
+        action = call()
+        np.testing.assert_allclose(action[:7], HOME, atol=1e-6)
+        np.testing.assert_allclose(action[7], 0.0, atol=1e-6)
+    print("probe fallback OK: no blob in wrist image, vision off, M7 path")
 
     # 3. DESCEND: 0.01 m/call down, x/y/quaternion fixed, grip open, all the
     # way to the floor (start_z - 0.25 = 0.10). No wrench contact stop in M5.
@@ -526,6 +541,10 @@ def main():
         action = call4()
         np.testing.assert_allclose(action[:7], home4, atol=1e-6)
         np.testing.assert_allclose(action[7], 0.0, atol=1e-6)
+    for i in range(3):  # M8 probe fallback on the blob-free wrist image
+        action = call4()
+        np.testing.assert_allclose(action[:7], home4, atol=1e-6)
+        np.testing.assert_allclose(action[7], 0.0, atol=1e-6)
     prev_z = home4[2]
     for i in range(25):  # descend to the floor (home_z - 0.25 = 0.15)
         action = call4()
@@ -551,7 +570,7 @@ def main():
     action = call4()
     np.testing.assert_allclose(action[2], 0.45, atol=1e-6)
     np.testing.assert_allclose(action[7], 0.90, atol=1e-6)
-    print("minimal-observation pick OK: full pick on ee_pose + status + grip only")
+    print("minimal-observation pick OK: full pick on ee_pose + status + grip + wrist image")
 
     # 16. (M7) The grasp-verified offset search, on minimal observations.
     # A drive helper: perfect tracking + the gripper model; echo=True
@@ -587,18 +606,18 @@ def main():
                 return i
         return None
 
-    # (a) Object under the start pose: one attempt. APPROACH 20 + DESCEND
-    # 25 + floor-transition 1 + CLOSE 10 + VERIFY 1 = 57 calls before the
-    # first LIFT call raises z.
+    # (a) Object under the start pose: one attempt. APPROACH 20 + PROBE
+    # fallback 3 + DESCEND 25 + floor-transition 1 + CLOSE 10 + VERIFY 1
+    # = 60 calls before the first LIFT call raises z.
     home_a = np.array([0.40, 0.00, 0.35, 1.0, 0.0, 0.0, 0.0], dtype=np.float32)
     peer_a, trace_a = drive_search(home_a, (0.40, 0.00), 100)
     assert len(trace_a) == 100, len(trace_a)
     first_lift_a = first_lift(trace_a, 0.10)
-    assert first_lift_a == 57, first_lift_a
+    assert first_lift_a == 60, first_lift_a
     assert abs(trace_a[-1][0] - 0.40) < 1e-6 and abs(trace_a[-1][1] - 0.00) < 1e-6, trace_a[-1]
     assert abs(trace_a[-1][2] - 0.40) < 1e-6 and abs(trace_a[-1][3] - 0.90) < 1e-6, trace_a[-1]
     peer_a.close()
-    print("search (a) OK: object at centre, one attempt, LIFT starts at call 58")
+    print("search (a) OK: object at centre, one attempt, LIFT starts at call 61")
 
     # (b) Object at +0.06 m in x: the centre attempt reads an empty close,
     # RETRY moves to +0.06, the second attempt reads the blocked grip and
@@ -609,7 +628,7 @@ def main():
     assert abs(trace_b[-1][0] - 0.46) < 1e-6 and abs(trace_b[-1][1] - 0.00) < 1e-6, trace_b[-1]
     assert abs(trace_b[-1][2] - 0.40) < 1e-6 and abs(trace_b[-1][3] - 0.90) < 1e-6, trace_b[-1]
     first_lift_b = first_lift(trace_b, 0.10)
-    assert first_lift_b is not None and first_lift_b > 57, first_lift_b  # a retry happened before lifting
+    assert first_lift_b is not None and first_lift_b > 60, first_lift_b  # a retry happened before lifting
     peer_b.close()
     print("search (b) OK: object at +0.06 x, retry finds it, LIFT holds it at x=0.46")
 
@@ -624,6 +643,70 @@ def main():
     peer_c.close()
     print("search (c) OK: no object, echo grip, full tour ends at centre like M6")
 
+    # 17. (M8) Wrist-camera visual servo. Synthetic wrist camera: 128x128,
+    # table grey, a red object disc whose pixel position is
+    # centre + K(z) @ (object_xy - ee_xy), K scaling with 1/height above
+    # the table (table at the descent floor). Dark gripper fingers intrude
+    # into the bottom strip, which the detector must exclude.
+    K0 = np.array([[-800.0, 150.0], [120.0, 900.0]])  # px per metre at home height
+
+    def _wrist_image(ee_xyz, object_xy, home_z):
+        img = np.full((128, 128, 3), 100, dtype=np.uint8)
+        img[112:, 44:84] = (30, 30, 30)  # gripper fingers, bottom strip
+        if object_xy is not None:
+            height = max(float(ee_xyz[2]) - (home_z - 0.25), 0.05)
+            k = K0 * (0.25 / height)
+            px = np.array([64.0, 64.0]) + k @ (np.asarray(object_xy) - np.asarray(ee_xyz[:2]))
+            yy, xx = np.mgrid[0:128, 0:128]
+            img[(xx - px[0]) ** 2 + (yy - px[1]) ** 2 <= 100] = (220, 30, 30)
+        return img
+
+    def drive_vision(home, object_xy, max_calls, static_blob=False):
+        peer = Peer(connect())
+        measured_v = np.asarray(home, dtype=np.float32).copy()
+        grip_v = 0.0
+        trace = []
+
+        def call_v(status=0):
+            nonlocal measured_v, grip_v
+            obs = _minimal_observation(measured_v, grip=grip_v, status=status)
+            if static_blob:
+                img = np.full((128, 128, 3), 100, dtype=np.uint8)
+                img[20:34, 20:34] = (220, 30, 30)  # clutter fixed in pixels
+                obs["image.wrist"] = img
+            else:
+                obs["image.wrist"] = _wrist_image(measured_v, object_xy, float(home[2]))
+            answer = peer.infer(obs)
+            action = _action(answer)
+            measured_v = action[:7].copy()
+            grip_v = _sim_grip_for(float(action[7]), measured_v, object_xy)
+            trace.append((float(action[0]), float(action[1]), float(action[2]), float(action[7])))
+            return action
+
+        for _ in range(max_calls):
+            call_v()
+        return peer, trace
+
+    # (a) Object at (+0.05, -0.04): no M7 tour offset is within the grip
+    # tolerance of it, so only the servo can grasp it, on attempt 0.
+    home_v = np.array([0.40, 0.00, 0.35, 1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    peer_v, trace_v = drive_vision(home_v, (0.45, -0.04), 220)
+    assert abs(trace_v[-1][0] - 0.45) < 0.01 and abs(trace_v[-1][1] + 0.04) < 0.01, trace_v[-1]
+    assert abs(trace_v[-1][2] - 0.40) < 1e-6 and abs(trace_v[-1][3] - 0.90) < 1e-6, trace_v[-1]
+    lift_v = first_lift(trace_v, 0.10)
+    assert lift_v is not None and lift_v < 140, lift_v  # servo path, no tour
+    peer_v.close()
+    print("vision (a) OK: probe Jacobian + servo centres the blob, grasp at (+0.05, -0.04) on attempt 0")
+
+    # (b) A pixel-static clutter blob does not move with the EE, so the
+    # probe Jacobian is degenerate: vision must turn off and the M7 tour
+    # finds the object at +0.06 x.
+    peer_w, trace_w = drive_vision(home_v, (0.46, 0.00), 300, static_blob=True)
+    assert abs(trace_w[-1][0] - 0.46) < 1e-6 and abs(trace_w[-1][1] - 0.00) < 1e-6, trace_w[-1]
+    assert abs(trace_w[-1][2] - 0.40) < 1e-6 and abs(trace_w[-1][3] - 0.90) < 1e-6, trace_w[-1]
+    peer_w.close()
+    print("vision (b) OK: static clutter -> degenerate Jacobian -> vision off -> M7 tour grasps at +0.06 x")
+
     first.close()
     second.close()
     third.close()
@@ -632,7 +715,7 @@ def main():
     thread.join(10)
     assert not thread.is_alive(), "server thread did not stop"
     assert not errors, errors
-    print("M7 PICK TEST PASSED")
+    print("M8 PICK TEST PASSED")
 
 
 if __name__ == "__main__":
