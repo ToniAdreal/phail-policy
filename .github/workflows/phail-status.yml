@@ -37,4 +37,4 @@ jobs:
         continue-on-error: true
         env:
           POSITRONIC_PLATFORM_API_KEY: ${{ secrets.PHAIL_API_KEY }}
-        run: positronic eval status ${{ inputs.submission_id }}
+        run: positronic eval status --id=${{ inputs.submission_id }} --json
