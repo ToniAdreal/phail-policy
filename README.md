@@ -4,6 +4,10 @@ Scripted policy server for the Nebius x Positronic Physical AI Competition
 (PhAIL), team TwinTeleop. Deadline: **2026-12-13 23:59 UTC / 2026-12-14 07:59
 Beijing**. Submissions: 5/day. Stage-2 board set is `competition.sim_stage_2_v5`.
 
+Open-source write-up prize entry: see [WRITEUP.md](WRITEUP.md). Licence: MIT
+(see [LICENSE](LICENSE)). Final entry: submission `301ac5b971180ffc` (M8.1),
+Total ≈ 0.0163.
+
 ## M1 — hold-policy scaffold (done 2026-12-07, verified 2026-12-08 r46, superseded by M2)
 
 `server.py` spoke the Positronic policy API (protocol v3) on port 8000. The
